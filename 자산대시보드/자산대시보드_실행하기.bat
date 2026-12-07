@@ -29,7 +29,10 @@ if errorlevel 1 (
     exit /b 1
 )
 echo.
-echo 2) data 폴더의 엑셀을 읽습니다.
+echo 2) 최신 버전 확인 중...
+%PYCMD% updater.py
+echo.
+echo 3) data 폴더의 엑셀을 읽습니다.
 %PYCMD% asset_dashboard.py
 if errorlevel 1 (
     echo.

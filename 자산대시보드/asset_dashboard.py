@@ -57,6 +57,7 @@ OVERLAY_PATH = os.path.join(DATA_DIR, "내종목_수정.json")
 TX_PATH = os.path.join(DATA_DIR, "업데이트기록.json")      # 엑셀 이후 새로 입력하는 매수·매도·배당·급여·대출상환
 TICKER_PATH = os.path.join(DATA_DIR, "종목코드.json")
 TEMPLATE = os.path.join(BASE, "dashboard.html")
+SNAPSHOT = os.path.join(BASE, "내자산대시보드.html")   # 프로그램 없이 더블클릭으로 여는 마지막 화면 (커밋 안 함)
 UA = {"User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0 Safari/537.36"}
 
 US_WITHHOLD = 0.15     # 미국 배당 원천징수
@@ -972,7 +973,42 @@ class App:
     def refresh(self):
         with self.lock:
             self.data = build(self.paths, self.offline, self.mkt)
+            try:
+                write_static(self.data, SNAPSHOT)
+            except Exception:
+                pass
         return self.data
+
+
+def write_static(data, out):
+    """데이터를 품은 HTML 한 장 — 프로그램을 켜지 않아도 더블클릭으로 마지막 화면을 본다."""
+    with open(TEMPLATE, encoding="utf-8") as f:
+        html = f.read().replace("__DATA__", json.dumps(data, ensure_ascii=False, default=str).replace("</", "<\\/"))
+    os.makedirs(os.path.dirname(os.path.abspath(out)), exist_ok=True)
+    tmp = out + ".tmp"
+    with open(tmp, "w", encoding="utf-8") as f:
+        f.write(html)
+    os.replace(tmp, out)
+
+
+def make_shortcuts():
+    """바탕화면에 '내 자산 대시보드'(실행) · '내 자산 대시보드 (마지막 화면)' 바로가기를 한 번 만든다 (Windows)."""
+    if os.name != "nt":
+        return
+    import subprocess
+    bat = os.path.join(BASE, "자산대시보드_실행하기.bat")
+    ps = (
+        "$d=[Environment]::GetFolderPath('Desktop');$w=New-Object -ComObject WScript.Shell;"
+        "$a=Join-Path $d '내 자산 대시보드.lnk';if(-not(Test-Path $a)){$s=$w.CreateShortcut($a);"
+        f"$s.TargetPath='{bat}';$s.WorkingDirectory='{BASE}';$s.WindowStyle=7;$s.Save()}};"
+        "$b=Join-Path $d '내 자산 대시보드 (마지막 화면).lnk';if(-not(Test-Path $b)){$s=$w.CreateShortcut($b);"
+        f"$s.TargetPath='{SNAPSHOT}';$s.Save()}}"
+    )
+    try:
+        subprocess.run(["powershell", "-NoProfile", "-ExecutionPolicy", "Bypass", "-Command", ps],
+                       timeout=20, creationflags=0x08000000, capture_output=True)
+    except Exception:
+        pass
 
 
 def make_handler(app):
@@ -1178,15 +1214,11 @@ def main():
     print("읽을 엑셀:", ", ".join(os.path.basename(p) for p in paths))
 
     if a.static:
-        data = build(paths, a.offline)
-        with open(TEMPLATE, encoding="utf-8") as f:
-            html = f.read().replace("__DATA__", json.dumps(data, ensure_ascii=False, default=str).replace("</", "<\\/"))
-        os.makedirs(os.path.dirname(os.path.abspath(a.static)), exist_ok=True)
-        with open(a.static, "w", encoding="utf-8") as f:
-            f.write(html)
+        write_static(build(paths, a.offline), a.static)
         print("저장:", a.static)
         return
 
+    make_shortcuts()
     find_books(paths)                                 # 여기서 비밀번호 확인·엑셀 구성 점검 (실패하면 바로 안내)
     port = free_port(a.port)
     if a.foreground:
