@@ -22,7 +22,7 @@ if "%PYCMD%"=="" (
 )
 if not exist "data" mkdir data
 echo 1) 필요한 프로그램 확인 중... (처음 한 번은 1분 정도 걸려요)
-%PYCMD% -m pip install --disable-pip-version-check -q openpyxl msoffcrypto-tool
+%PYCMD% -m pip install --disable-pip-version-check -q openpyxl msoffcrypto-tool lxml
 if errorlevel 1 (
     echo [안내] 필요한 프로그램 설치에 실패했습니다. 인터넷 연결을 확인해주세요.
     pause

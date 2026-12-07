@@ -70,6 +70,7 @@ th{color:var(--ink2);font-weight:600;position:sticky;top:0;background:var(--surf
 tr.grp td{background:var(--wash);font-weight:650}
 tr.flag td{background:color-mix(in srgb,var(--s4) 12%,transparent)}
 .tbl{overflow:auto;max-height:620px}
+#fixOut td,#fixOut th{text-align:left}#fixOut details{border-top:1px solid var(--ring);padding:8px 0}#fixOut summary{cursor:pointer}#fixOut td.r,#fixOut th.r{text-align:right;white-space:nowrap}#fixOut code{font-size:12px;word-break:break-all}#fixOut .tbl{max-height:420px}
 td input,td select{width:84px;font:inherit;font-size:12px;padding:2px 4px;border:1px solid var(--ring);border-radius:5px;background:var(--surface);color:var(--ink);text-align:right}
 td input.wide{width:120px;text-align:left}
 .tag{font-size:10.5px;border-radius:4px;padding:0 5px;border:1px solid var(--ring);color:var(--ink2);margin-left:4px}
@@ -256,6 +257,12 @@ a.more:hover{text-decoration:underline}
 <section class="tab" data-tab="check">
 <h2>점검 — 연봉 · 대출 · 주식소득</h2>
 <div class="card checks" id="checks"></div>
+<div class="card" id="fixCard">
+  <h3>엑셀 분기말 보정</h3>
+  <div class="cap">미국포트폴리오 엑셀의 '미국주식_…' 시트마다 그 분기말(연말) 기준으로 바로잡습니다: 종가(K열) · 1회 배당과 지급주기 · 분기말 환율(서울외국환중개) · 원화환산의 고정 환율(1400/1350) · Q~Z 분산종목 수식(다른 종목 행을 가리키던 평가이익 등). 차트·서식·다른 시트는 그대로 두고, 같은 비밀번호로 다시 잠가 <b>data 폴더의 원본 자리에 저장</b>합니다. 고치기 전 원본은 output\백업 폴더에 그대로 남습니다.</div>
+  <div style="display:flex;gap:8px;flex-wrap:wrap"><button class="btn" id="fixPreview">① 무엇이 바뀌는지 보기</button><button class="btn pri" id="fixApply">② 엑셀에 반영</button></div>
+  <div id="fixOut" style="margin-top:12px"></div>
+</div>
 
 </section>
 <div class="note" id="notes"></div>
@@ -796,6 +803,40 @@ function showTab(t){
 document.querySelectorAll('#tabs button').forEach(b=>b.onclick=()=>showTab(b.dataset.tab));
 document.addEventListener('click',e=>{ const a=e.target.closest('[data-go]'); if(a){ e.preventDefault(); showTab(a.dataset.go); } });
 (function(){ let t=(location.hash||'').slice(1); if(!t){ try{ t=localStorage.getItem('asset-dash-tab')||''; }catch(e){} } showTab(t||'home'); })();
+
+/* ---------- 엑셀 분기말 보정 ---------- */
+function renderFix(res){
+  const S=res.sheets.filter(s=>s.changes.length||s.notes.length);
+  const head = res.saved ? `<p><span class="badge ok">반영됨</span> <b>${esc(res.file)}</b>에 ${res.total}곳을 고쳐 저장했어요. 원본 백업: <code>${esc(res.backup)}</code><br>엑셀을 열면 전체가 다시 계산됩니다(닫을 때 '저장'을 누르면 계산값까지 저장돼요).</p>`
+    : `<p><span class="badge info">미리보기</span> <b>${esc(res.file)}</b>에서 ${res.total}곳이 바뀝니다. 아직 저장하지 않았어요.</p>`;
+  const sheets = S.map(s=>{
+    const kinds={}; s.changes.forEach(c=>{ const k=/종가/.test(c.why)?'종가':/배당|지급주기/.test(c.why)?'배당':/원화환산/.test(c.why)?'원화환산':/환율/.test(c.why)?'환율':'수식'; kinds[k]=(kinds[k]||0)+1; });
+    const sumTxt=Object.entries(kinds).map(([k,v])=>`${k} ${v}`).join(' · ')||'변경 없음';
+    return `<details><summary><b>${esc(s.sheet)}</b> <span class="sub">${s.date} · 환율 ${s.fx??'-'} · ${sumTxt}</span></summary><div class="tbl"><table><tr><th>칸</th><th>내용</th></tr>${s.changes.map(c=>`<tr><td>${c.cell}</td><td>${esc(c.why)}</td></tr>`).join('')}${s.notes.map(n=>`<tr><td>참고</td><td>${esc(n)}</td></tr>`).join('')}</table></div></details>`;}).join('');
+  const dv=(res.dividends||[]);
+  const divs = dv.length? `<h3 style="margin-top:14px">배당 변동 (2024년~현재 · 주당, 현재 주식 수 기준)</h3><div class="tbl"><table><tr><th>종목</th><th>주기</th><th>변동</th><th class="r">처음→최근</th></tr>${dv.map(d=>`<tr><td>${esc(d.name)} <span class="sub">${d.ticker}</span></td><td>${d.freq}</td><td>${d.variable?`매번 달라짐 ${d.lo}~${d.hi}`:d.steps.map(x=>`${x.amt}<span class="sub">(${x.date.slice(2,7)})</span>`).join(' → ')}</td><td class="r">${d.first} → ${d.latest} <b>${d.change==null?'':(d.change>0?'+':'')+d.change+'%'}</b></td></tr>`).join('')}</table></div>` : '';
+  $('#fixOut').innerHTML = head + sheets + divs;
+}
+async function runFix(save){
+  if(STATIC){ toast('엑셀 보정은 실행기(자산대시보드_실행하기.bat)로 연 화면에서만 돼요.'); return; }
+  const btns=[$('#fixPreview'),$('#fixApply')]; btns.forEach(b=>b.disabled=true);
+  $('#fixOut').innerHTML='<p class="sub">분기말 종가·배당·환율을 받아오는 중… (처음엔 1~2분 걸려요)</p>';
+  try{
+    const r=await (await fetch('/api/fixexcel',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({save})})).json();
+    if(QUIT) return;
+    if(!r.ok){ $('#fixOut').innerHTML=`<p><span class="badge bad">실패</span> ${esc(r.error)}</p>`; return; }
+    renderFix(r.result);
+    if(r.data){ D=r.data; render(); toast('엑셀에 반영하고 대시보드를 새로 계산했어요.'); }
+  }catch(e){ $('#fixOut').innerHTML='<p><span class="badge bad">실패</span> 대시보드 프로그램과 연결이 끊겼어요. 실행기를 다시 켜주세요.</p>'; }
+  finally{ btns.forEach(b=>b.disabled=false); }
+}
+$('#fixPreview').onclick=()=>runFix(false);
+$('#fixApply').onclick=()=>{
+  const b=$('#fixApply');
+  if(b.dataset.arm!=='1'){ b.dataset.arm='1'; b.textContent='한 번 더 누르면 엑셀 저장 (엑셀은 닫아두세요)'; setTimeout(()=>{ b.dataset.arm=''; b.textContent='② 엑셀에 반영'; },5000); return; }
+  b.dataset.arm=''; b.textContent='② 엑셀에 반영'; runFix(true);
+};
+if(STATIC){ const fc=$('#fixCard'); if(fc) fc.querySelector('.cap').insertAdjacentHTML('beforeend','<br><b>※ 이 화면은 저장된 스냅샷이라 보정 버튼이 동작하지 않아요. 실행기로 연 대시보드에서 눌러주세요.</b>'); }
 
 /* ---------- 종료 ---------- */
 $('#btnQuit').onclick=async()=>{

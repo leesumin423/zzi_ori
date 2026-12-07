@@ -57,7 +57,7 @@ OVERLAY_PATH = os.path.join(DATA_DIR, "내종목_수정.json")
 TX_PATH = os.path.join(DATA_DIR, "업데이트기록.json")      # 엑셀 이후 새로 입력하는 매수·매도·배당·급여·대출상환
 TICKER_PATH = os.path.join(DATA_DIR, "종목코드.json")
 TEMPLATE = os.path.join(BASE, "dashboard.html")
-UA = {"User-Agent": "Mozilla/5.0 (asset-dashboard)"}
+UA = {"User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0 Safari/537.36"}
 
 US_WITHHOLD = 0.15     # 미국 배당 원천징수
 KR_WITHHOLD = 0.154    # 국내 배당소득세(일반계좌 기준)
@@ -133,7 +133,8 @@ def ask_password(prompt):
 _PASSWORD = None    # 실행 중 메모리에만 보관 (파일에 쓰지 않음). 화면 수정 때마다 다시 묻지 않기 위함.
 
 
-def open_book(path, password=None):
+def decrypt_book(path, password=None):
+    """(원본 바이트, 해제된 xlsx 바이트, 암호여부) — 해제본은 메모리에만 둔다."""
     global _PASSWORD
     name = os.path.basename(path)
     try:
@@ -141,34 +142,37 @@ def open_book(path, password=None):
             raw = f.read()
     except PermissionError:
         raise FriendlyError(f"'{name}' 파일을 읽을 수 없습니다. 엑셀에서 열려 있으면 닫고 다시 실행해주세요.")
-    if raw[:4] == b"\xd0\xcf\x11\xe0":          # 암호화된 OOXML (CDFV2)
-        if msoffcrypto is None:
-            raise FriendlyError("암호 걸린 엑셀을 열 프로그램이 없습니다. 실행기를 다시 실행하면 자동 설치됩니다.")
-        office = msoffcrypto.OfficeFile(io.BytesIO(raw))
-        for attempt in range(3):
-            pw = password or _PASSWORD or os.environ.get("ASSET_XLSX_PASSWORD")
-            if not pw:
-                try:
-                    pw = ask_password(f"\n'{name}' 비밀번호를 입력하고 Enter (숫자는 키보드 위쪽 줄로): ").strip()
-                except EOFError:
-                    raise FriendlyError("비밀번호 입력이 중단됐습니다. 실행기를 다시 더블클릭해서 입력해주세요.")
+    if raw[:4] != b"\xd0\xcf\x11\xe0":          # 암호 없는 일반 xlsx
+        return raw, raw, False
+    if msoffcrypto is None:
+        raise FriendlyError("암호 걸린 엑셀을 열 프로그램이 없습니다. 실행기를 다시 실행하면 자동 설치됩니다.")
+    for attempt in range(3):
+        pw = password or _PASSWORD or os.environ.get("ASSET_XLSX_PASSWORD")
+        if not pw:
             try:
-                office.load_key(password=pw)
-                buf = io.BytesIO()
-                office.decrypt(buf)                      # 메모리에서만 해제
-                buf.seek(0)
-                _PASSWORD = pw
-                return openpyxl.load_workbook(buf, data_only=True), True
-            except Exception:
-                password = _PASSWORD = None
-                os.environ.pop("ASSET_XLSX_PASSWORD", None)
-                print(f"  → 비밀번호가 맞지 않습니다. ({attempt + 1}/3)")
-                office = msoffcrypto.OfficeFile(io.BytesIO(raw))
-        raise FriendlyError("비밀번호가 3번 틀렸습니다. 실행기를 다시 켜서 입력해주세요.")
+                pw = ask_password(f"\n'{name}' 비밀번호를 입력하고 Enter (숫자는 키보드 위쪽 줄로): ").strip()
+            except EOFError:
+                raise FriendlyError("비밀번호 입력이 중단됐습니다. 실행기를 다시 더블클릭해서 입력해주세요.")
+        try:
+            office = msoffcrypto.OfficeFile(io.BytesIO(raw))
+            office.load_key(password=pw)
+            buf = io.BytesIO()
+            office.decrypt(buf)                      # 메모리에서만 해제
+            _PASSWORD = pw
+            return raw, buf.getvalue(), True
+        except Exception:
+            password = _PASSWORD = None
+            os.environ.pop("ASSET_XLSX_PASSWORD", None)
+            print(f"  → 비밀번호가 맞지 않습니다. ({attempt + 1}/3)")
+    raise FriendlyError("비밀번호가 3번 틀렸습니다. 실행기를 다시 켜서 입력해주세요.")
+
+
+def open_book(path, password=None):
+    raw, plain, enc = decrypt_book(path, password)
     try:
-        return openpyxl.load_workbook(io.BytesIO(raw), data_only=True), False
+        return openpyxl.load_workbook(io.BytesIO(plain), data_only=True), enc
     except Exception:
-        raise FriendlyError(f"'{name}' 파일을 엑셀로 읽을 수 없습니다. .xlsx 형식인지 확인해주세요.")
+        raise FriendlyError(f"'{os.path.basename(path)}' 파일을 엑셀로 읽을 수 없습니다. .xlsx 형식인지 확인해주세요.")
 
 
 def find_books(paths):
@@ -929,6 +933,34 @@ def snapshot(mkt, date, label, us_items, kr_items, loans, salary, divs):
                 monthlyPay=monthly, divReceived=sum(divs[year]["total"]) if year in divs else None)
 
 
+def fix_excel(paths, mkt, save=True):
+    """미국포트폴리오 엑셀의 분기말 시트를 그 시점 기준(종가·배당·환율·Q~Z 수식)으로 바로잡아 같은 자리에 저장"""
+    try:
+        import excel_fix
+        import lxml  # noqa: F401
+    except ImportError:
+        raise FriendlyError("엑셀 보정에 필요한 프로그램(lxml)이 없습니다. 대시보드를 [종료]하고 실행기를 다시 켜면 자동 설치됩니다.")
+    target = None
+    for p in paths:
+        wb, _ = open_book(p)
+        if any(n.startswith("미국주식_") for n in wb.sheetnames):
+            target = p
+            break
+    if not target:
+        raise FriendlyError("data 폴더에서 미국포트폴리오 엑셀('미국주식_…' 시트)을 찾지 못했습니다.")
+    out_dir = os.path.join(BASE, "output")
+    try:
+        res = excel_fix.fix_portfolio(target, mkt, ticker_map(), load_json(TICKER_PATH, {}), decrypt_book,
+                                      sheet_name_date, out_dir, save=save, log=lambda *x: None,
+                                      get_password=lambda: _PASSWORD)
+    except PermissionError:
+        raise FriendlyError("엑셀 파일이 열려 있어 저장하지 못했습니다. 엑셀을 닫고 다시 눌러주세요.")
+    os.makedirs(out_dir, exist_ok=True)
+    with open(os.path.join(out_dir, "엑셀보정_내역.txt"), "w", encoding="utf-8") as f:
+        f.write(excel_fix.report_text(res))
+    return res
+
+
 class App:
     def __init__(self, paths, offline=False):
         self.paths, self.offline = paths, offline
@@ -1005,6 +1037,19 @@ def make_handler(app):
                 txs = [t for t in body.get("tx", []) if isinstance(t, dict) and t.get("date") and t.get("type")]
                 save_json(TX_PATH, txs)
                 return self._send(200, json.dumps(app.refresh(), ensure_ascii=False, default=str))
+            if u.path == "/api/fixexcel":
+                try:
+                    res = fix_excel(app.paths, app.mkt, save=bool(body.get("save")))
+                except FriendlyError as e:
+                    return self._send(200, json.dumps(dict(ok=False, error=str(e)), ensure_ascii=False))
+                except Exception as e:
+                    import traceback
+                    os.makedirs(os.path.join(BASE, "output"), exist_ok=True)
+                    with open(os.path.join(BASE, "output", "오류기록.txt"), "w", encoding="utf-8") as f:
+                        traceback.print_exc(file=f)
+                    return self._send(200, json.dumps(dict(ok=False, error=f"엑셀 보정 중 문제가 생겼습니다({e}). 원본은 바뀌지 않았어요. output\\오류기록.txt 를 캡처해서 알려주세요."), ensure_ascii=False))
+                data = app.refresh() if res.get("saved") else None
+                return self._send(200, json.dumps(dict(ok=True, result=res, data=data), ensure_ascii=False, default=str))
             if u.path == "/api/refresh":
                 return self._send(200, json.dumps(app.refresh(), ensure_ascii=False, default=str))
             return self._send(404, '{"error":"not found"}')
@@ -1099,11 +1144,21 @@ def main():
     ap.add_argument("--port", type=int, default=8765)
     ap.add_argument("--offline", action="store_true", help="인터넷 조회 없이 cache 폴더 값만 사용")
     ap.add_argument("--foreground", action="store_true", help="검은 창에서 서버를 계속 실행(창을 닫으면 종료)")
+    ap.add_argument("--fix-excel", action="store_true", help="미국포트폴리오 엑셀 분기말 시트를 그 시점 기준으로 바로잡아 저장(원본은 output/백업)")
     ap.add_argument("--serve", action="store_true", help=argparse.SUPPRESS)   # 내부용: 창 없는 서버
     a = ap.parse_args()
 
     if a.serve:
         serve(a.files, a.port, a.offline)
+        return
+
+    if a.fix_excel:
+        os.makedirs(DATA_DIR, exist_ok=True)
+        paths = [os.path.abspath(p) for p in (a.files or sorted(os.path.join(DATA_DIR, f) for f in os.listdir(DATA_DIR)
+                 if f.lower().endswith((".xlsx", ".xlsm")) and not f.startswith("~$")))]
+        import excel_fix
+        print("분기말 종가·배당·환율 확인 중… (1~2분)")
+        print(excel_fix.report_text(fix_excel(paths, Market(a.offline))))
         return
 
     if not a.static:                                  # 이미 켜져 있으면 브라우저만 연다
