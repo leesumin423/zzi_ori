@@ -171,9 +171,16 @@ def decrypt_book(path, password=None):
 def open_book(path, password=None):
     raw, plain, enc = decrypt_book(path, password)
     try:
-        return openpyxl.load_workbook(io.BytesIO(plain), data_only=True), enc
+        wb = openpyxl.load_workbook(io.BytesIO(plain), data_only=True)
     except Exception:
         raise FriendlyError(f"'{os.path.basename(path)}' 파일을 엑셀로 읽을 수 없습니다. .xlsx 형식인지 확인해주세요.")
+    try:   # 대시보드가 고친 뒤 엑셀에서 아직 다시 계산·저장하지 않았으면 합계 칸이 옛 값이다
+        import zipfile
+        wb.calc_stale = b'fullCalcOnLoad="1"' in zipfile.ZipFile(io.BytesIO(plain)).read("xl/workbook.xml")
+    except Exception:
+        wb.calc_stale = False
+    wb.source_path = path
+    return wb, enc
 
 
 def find_books(paths):
@@ -549,6 +556,48 @@ class Market:
                 f *= ratio
         return f
 
+    def kr_close(self, code, date):
+        """국내 종목의 그날(휴일이면 직전 거래일) 실제 종가 — 네이버 일별시세(수정주가 아님)"""
+        if isinstance(date, str):
+            date = dt.date.fromisoformat(date)
+        path = os.path.join(CACHE_DIR, "kr_close.json")
+        cache = load_json(path, {})
+        key = f"{code}|{date.isoformat()}"
+        if key in cache:
+            return cache[key]
+        if self.offline:
+            return None
+        bdays = max(0, int(((dt.date.today() - date).days) * 245 / 365))
+        page, seen, val = bdays // 60 + 1, set(), None
+        for _ in range(8):
+            if page < 1 or page in seen:
+                break
+            seen.add(page)
+            try:
+                rows = json.loads(self._get(f"https://m.stock.naver.com/api/stock/{code}/price?pageSize=60&page={page}", 10))
+            except Exception:
+                return None
+            if not rows:
+                page -= 1
+                continue
+            days = [r["localTradedAt"][:10] for r in rows]          # 최신 → 과거
+            if days[-1] > date.isoformat():
+                page += 1
+                continue
+            if days[0] < date.isoformat() and page > 1:
+                # 이 페이지가 모두 기준일보다 앞이면, 앞 페이지에 더 가까운 날이 있는지 확인
+                prev = json.loads(self._get(f"https://m.stock.naver.com/api/stock/{code}/price?pageSize=60&page={page - 1}", 10))
+                rows = prev + rows
+            for r in rows:
+                if r["localTradedAt"][:10] <= date.isoformat():
+                    val = float(str(r["closePrice"]).replace(",", ""))
+                    break
+            break
+        if val is not None:
+            with self.lock:
+                cache = load_json(path, {}); cache[key] = val; save_json(path, cache)
+        return val
+
     def ttm_dps(self, ticker, asof=None):
         """최근 12개월 주당 배당금(현재 주식 수 기준)과 연간 지급 횟수"""
         c = self.chart(ticker)
@@ -786,6 +835,9 @@ def build(paths, offline=False, mkt=None):
     for t in txs:
         if t.get("ticker"):
             t["ticker"] = str(t["ticker"]).strip().upper()
+    all_txs = txs
+    in_sheets = {s["sheet"] for s in us_sheets}
+    txs = [t for t in txs if t.get("excelSheet") not in in_sheets or t.get("type") not in ("buy", "sell")]   # 자동으로 만든 분기 시트에 이미 들어간 매매는 다시 더하지 않음
 
     tickers = {h["ticker"] for s in us_sheets for h in s["holdings"] if h["ticker"]}
     tickers |= {h["ticker"] for y in kr_years.values() for h in y["holdings"] if h["ticker"]}
@@ -795,7 +847,10 @@ def build(paths, offline=False, mkt=None):
     ths = [threading.Thread(target=mkt.chart, args=(t,)) for t in tickers]
     [t.start() for t in ths]; [t.join() for t in ths]
     fx_today, fx_today_d = mkt.fx(today)
-    apply_other_tx(txs, salary, loans, divs, mkt)
+    # 엑셀 배당시트에도 적은 배당: 엑셀이 다시 계산·저장된 뒤엔 엑셀 합계에 이미 들어 있으므로 빼고 센다
+    stale = getattr(books["portfolio"], "calc_stale", False)
+    apply_other_tx([t for t in txs if not (t.get("type") == "div" and t.get("excel") and not stale)],
+                   salary, loans, divs, mkt)
 
     # 미국 분기 시트별 평가
     us_hist = []
@@ -897,7 +952,7 @@ def build(paths, offline=False, mkt=None):
         usHistory=us_hist, current=current, snapshots=snaps, networth=networth,
         realized=merge_realized(realized_by_year(us_sheets, kr_years), tx_realized),
         tax=dict(us=US_WITHHOLD, kr=KR_WITHHOLD), overlay=overlay,
-        tx=txs, txNotes=tx_notes, baseDate=base_date,
+        tx=all_txs, txNotes=tx_notes, baseDate=base_date,
     )
 
 
@@ -917,6 +972,13 @@ def enrich_quote(mkt, h):
         h["price"] = h["sheetPrice"]
     dps, n = mkt.ttm_dps(h.get("ticker")) if c else (0.0, 0)
     h["ttmDps"], h["divCount"] = dps, n
+    if c and c.get("divs"):
+        start = (dt.date.today() - dt.timedelta(days=400)).isoformat()
+        ev = [(d, a) for d, a in c["divs"] if d > start]
+        h["lastDps"] = ev[-1][1] if ev else None
+        h["exMonths"] = sorted({int(d[5:7]) for d, _ in ev})
+    else:
+        h["lastDps"], h["exMonths"] = None, []
     h["quoteName"] = c.get("name") if c else None
     return h
 
@@ -939,8 +1001,79 @@ def snapshot(mkt, date, label, us_items, kr_items, loans, salary, divs):
                 monthlyPay=monthly, divReceived=sum(divs[year]["total"]) if year in divs else None)
 
 
-def fix_excel(paths, mkt, save=True):
-    """미국포트폴리오 엑셀의 분기말 시트를 그 시점 기준(종가·배당·환율·Q~Z 수식)으로 바로잡아 같은 자리에 저장"""
+def resolve_kr(mkt):
+    """국내 종목명 → 6자리 코드 (종목코드.json → 네이버 자동완성, cache 저장)"""
+    tm = ticker_map()
+    path = os.path.join(CACHE_DIR, "kr_codes_v2.json")
+    cache = load_json(path, {})
+
+    def f(name):
+        t = tm.get(norm(name))
+        if t and is_kr(t):
+            return t
+        if name in cache:
+            return cache[name]
+        code = None
+        if not mkt.offline:
+            try:
+                d = json.loads(mkt._get("https://ac.stock.naver.com/ac?q=" + urllib.parse.quote(name) + "&target=stock", 8))
+                items = [i for i in d.get("items", []) if i.get("nationCode") == "KOR"]
+                exact = [i for i in items if re.sub(r"\s", "", i["name"]).upper() == re.sub(r"\s", "", name).upper()]
+                code = (exact or [{}])[0].get("code")      # 이름이 정확히 같은 종목만 (비슷한 이름의 다른 회사 방지)
+            except Exception:
+                code = None
+            cache[name] = code
+            save_json(path, cache)
+        return code
+    return f
+
+
+def portfolio_path(paths):
+    for p in paths:
+        wb, _ = open_book(p)
+        if any(n.startswith("미국주식_") for n in wb.sheetnames):
+            return p
+    raise FriendlyError("data 폴더에서 미국포트폴리오 엑셀('미국주식_…' 시트)을 찾지 못했습니다.")
+
+
+EXCEL_LOCK = threading.Lock()          # 자동 업데이트와 배당 기록이 동시에 엑셀을 쓰지 않도록
+
+
+def save_dividends(paths, mkt, entries):
+    """대시보드에서 입력한 배당을 엑셀 배당시트(YY)에 기록"""
+    import excel_fix
+    target = portfolio_path(paths)
+    if excel_locked(target):
+        raise FriendlyError("엑셀 파일이 열려 있어 엑셀에는 기록하지 못했습니다(대시보드에는 저장됨). 엑셀을 닫고 다시 저장해주세요.")
+    try:
+        with EXCEL_LOCK:
+            return excel_fix.write_dividends(target, entries, mkt, ticker_map(), load_json(TICKER_PATH, {}), decrypt_book,
+                                             os.path.join(BASE, "output"), get_password=lambda: _PASSWORD)
+    except PermissionError:
+        raise FriendlyError("엑셀 파일이 열려 있어 엑셀에는 기록하지 못했습니다(대시보드에는 저장됨). 엑셀을 닫고 다시 저장해주세요.")
+
+
+def us_trades(txs, tmap):
+    """엑셀 분기 시트에 넣을 수 있는 미국주식 매수·매도 기록 [(번호, 기록)]"""
+    out = []
+    for i, t in enumerate(txs):
+        if t.get("type") not in ("buy", "sell") or t.get("excelSheet"):
+            continue
+        tk = (t.get("ticker") or "").strip().upper() or tmap.get(norm(t.get("name"))) or ""
+        if tk and not is_kr(tk):
+            out.append((i, dict(t, ticker=tk)))
+    return out
+
+
+def excel_locked(path):
+    """엑셀에서 열려 있으면 같은 폴더에 '~$파일명' 잠금 파일이 생긴다"""
+    d, b = os.path.split(path)
+    return any(os.path.exists(os.path.join(d, pre + b[k:])) for pre, k in (("~$", 0), ("~$", 2)))
+
+
+def fix_excel(paths, mkt, save=True, log=None):
+    """미국포트폴리오 엑셀을 그 시점 기준(종가·배당·환율·Q~Z 수식)으로 바로잡고,
+    끝난 분기의 시트가 없으면 대시보드에 입력한 매수·매도로 새로 만들어 같은 자리에 저장"""
     try:
         import excel_fix
         import lxml  # noqa: F401
@@ -954,17 +1087,66 @@ def fix_excel(paths, mkt, save=True):
             break
     if not target:
         raise FriendlyError("data 폴더에서 미국포트폴리오 엑셀('미국주식_…' 시트)을 찾지 못했습니다.")
+    if save and excel_locked(target):
+        raise FriendlyError("엑셀 파일이 열려 있어 저장하지 못했습니다. 엑셀을 닫고 다시 눌러주세요.")
     out_dir = os.path.join(BASE, "output")
+    tmap = ticker_map()
     try:
-        res = excel_fix.fix_portfolio(target, mkt, ticker_map(), load_json(TICKER_PATH, {}), decrypt_book,
-                                      sheet_name_date, out_dir, save=save, log=lambda *x: None,
-                                      get_password=lambda: _PASSWORD)
+        with EXCEL_LOCK:
+            all_tx = load_tx()
+            res = excel_fix.fix_portfolio(target, mkt, tmap, load_json(TICKER_PATH, {}), decrypt_book,
+                                          sheet_name_date, out_dir, save=save, log=log or (lambda *x: None),
+                                          get_password=lambda: _PASSWORD, resolve_kr=resolve_kr(mkt),
+                                          txs=us_trades(all_tx, tmap))
+            if res.get("saved") and res.get("created"):   # 새 시트에 넣은 매매는 표시해 두어 대시보드에서 두 번 더하지 않게
+                for c in res["created"]:
+                    for i in c["used"]:
+                        all_tx[i]["excelSheet"] = c["sheet"]
+                save_json(TX_PATH, all_tx)
+                tm = load_json(TICKER_PATH, {})                 # 새로 넣은 종목 이름 → 티커 기억
+                for c in res["created"]:
+                    for x in c.get("added", []):
+                        tm.setdefault(x["name"], x["ticker"])
+                save_json(TICKER_PATH, tm)
     except PermissionError:
         raise FriendlyError("엑셀 파일이 열려 있어 저장하지 못했습니다. 엑셀을 닫고 다시 눌러주세요.")
     os.makedirs(out_dir, exist_ok=True)
     with open(os.path.join(out_dir, "엑셀보정_내역.txt"), "w", encoding="utf-8") as f:
         f.write(excel_fix.report_text(res))
     return res
+
+
+def auto_update(app):
+    """대시보드를 켤 때 한 번: 끝난 분기 시트 만들기 + 전체 보정을 알아서 하고 결과를 남긴다."""
+    st = dict(at=dt.datetime.now().strftime("%Y-%m-%d %H:%M"), status="running")
+    app.auto = st
+    if app.data is not None:
+        app.data["autoUpdate"] = st
+    try:
+        res = fix_excel(app.paths, app.mkt, save=True)
+        st.update(status="saved" if res.get("saved") else "nochange", total=res.get("total", 0),
+                  created=[dict(sheet=c["sheet"], trades=c["trades"], notes=c["notes"]) for c in res.get("created", [])],
+                  sheets=[dict(sheet=x["sheet"], n=len(x["changes"]), changes=x["changes"][:40]) for x in res["sheets"] if x["changes"]],
+                  backup=os.path.basename(res.get("backup") or ""))
+        if res.get("saved"):
+            app.refresh()
+    except FriendlyError as e:
+        st.update(status="skipped", error=str(e))
+    except Exception as e:
+        import traceback
+        os.makedirs(os.path.join(BASE, "output"), exist_ok=True)
+        with open(os.path.join(BASE, "output", "오류기록.txt"), "w", encoding="utf-8") as f:
+            traceback.print_exc(file=f)
+        st.update(status="error", error=f"자동 업데이트 중 문제가 생겼습니다({e}). 엑셀 원본은 그대로예요.")
+    try:
+        with open(os.path.join(BASE, "output", "자동업데이트_내역.txt"), "a", encoding="utf-8") as f:
+            f.write(f"\n[{st['at']}] {st['status']} 수정 {st.get('total', 0)}곳"
+                    + "".join(f"\n  새 시트 {c['sheet']} (매매 {c['trades']}건 반영)" for c in st.get("created", []))
+                    + (f"\n  {st['error']}" if st.get("error") else ""))
+    except Exception:
+        pass
+    if app.data is not None:
+        app.data["autoUpdate"] = st
 
 
 class App:
@@ -974,10 +1156,12 @@ class App:
         self.mkt = Market(offline=offline)
         self.last_seen = time.time()
         self.server = None
+        self.auto = None
 
     def refresh(self):
         with self.lock:
             self.data = build(self.paths, self.offline, self.mkt)
+            self.data["autoUpdate"] = self.auto
             try:
                 write_static(self.data, SNAPSHOT)
             except Exception:
@@ -1076,8 +1260,40 @@ def make_handler(app):
                 return self._send(200, json.dumps(app.refresh(), ensure_ascii=False, default=str))
             if u.path == "/api/tx":
                 txs = [t for t in body.get("tx", []) if isinstance(t, dict) and t.get("date") and t.get("type")]
+                sig = lambda t: tuple(str(t.get(k) or "") for k in ("type", "date", "ticker", "name", "broker", "qty", "price"))
+                marks = {}
+                for t in load_tx():                                  # 엑셀 시트에 들어갔다는 표시는 화면 저장으로 지워지지 않게
+                    if t.get("excelSheet"):
+                        marks.setdefault(sig(t), []).append(t["excelSheet"])
+                for t in txs:
+                    if not t.get("excelSheet") and marks.get(sig(t)):
+                        t["excelSheet"] = marks[sig(t)].pop(0)
                 save_json(TX_PATH, txs)
                 return self._send(200, json.dumps(app.refresh(), ensure_ascii=False, default=str))
+            if u.path == "/api/dividends":
+                new = [dict(type="div", date=e["date"], ticker=(e.get("ticker") or "").upper(), name=e.get("name"),
+                            broker=e.get("broker"), amount=float(e["amount"]), currency=e.get("currency") or "USD",
+                            qty=e.get("qty"), dps=e.get("dps"), cost=e.get("cost"), excel=bool(body.get("excel")), memo="배당 빠른 입력")
+                       for e in body.get("entries", []) if e.get("date") and float(e.get("amount") or 0) > 0]
+                if not new:
+                    return self._send(200, json.dumps(dict(ok=False, error="저장할 배당이 없습니다."), ensure_ascii=False))
+                res, err = None, None
+                if body.get("excel"):
+                    try:
+                        res = save_dividends(app.paths, app.mkt, new)
+                    except FriendlyError as e:
+                        err = str(e)
+                    except Exception as e:
+                        import traceback
+                        os.makedirs(os.path.join(BASE, "output"), exist_ok=True)
+                        with open(os.path.join(BASE, "output", "오류기록.txt"), "w", encoding="utf-8") as f:
+                            traceback.print_exc(file=f)
+                        err = f"엑셀 기록 중 문제가 생겼습니다({e}). 대시보드에는 저장했어요."
+                    okset = {(r["date"], r.get("ticker"), r.get("broker"), r.get("amount")) for r in (res or {}).get("results", []) if r.get("ok") and not r.get("info")}
+                    for t in new:
+                        t["excel"] = (t["date"], t["ticker"], t["broker"], t["amount"]) in okset and bool((res or {}).get("saved"))
+                save_json(TX_PATH, load_tx() + new)
+                return self._send(200, json.dumps(dict(ok=True, result=res, error=err, data=app.refresh()), ensure_ascii=False, default=str))
             if u.path == "/api/fixexcel":
                 try:
                     res = fix_excel(app.paths, app.mkt, save=bool(body.get("save")))
@@ -1127,6 +1343,10 @@ def serve(paths, port, offline):
     app.refresh()
     srv = ThreadingHTTPServer(("127.0.0.1", port), make_handler(app))
     app.server = srv
+    if not offline and os.environ.get("ASSET_NO_AUTO") != "1":
+        threading.Thread(target=auto_update, args=(app,), daemon=True).start()
+    else:
+        app.auto = app.data["autoUpdate"] = dict(status="off")
 
     def idle_watch():
         while True:
@@ -1199,7 +1419,7 @@ def main():
                  if f.lower().endswith((".xlsx", ".xlsm")) and not f.startswith("~$")))]
         import excel_fix
         print("분기말 종가·배당·환율 확인 중… (1~2분)")
-        print(excel_fix.report_text(fix_excel(paths, Market(a.offline))))
+        print(excel_fix.report_text(fix_excel(paths, Market(a.offline), log=print)))
         return
 
     if not a.static:                                  # 이미 켜져 있으면 브라우저만 연다

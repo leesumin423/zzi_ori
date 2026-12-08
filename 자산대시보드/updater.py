@@ -2,7 +2,7 @@
 
 - data/ · cache/ · output/ (엑셀·기록·시세) 은 절대 건드리지 않는다.
 - 인터넷이 안 되거나 받다가 문제가 생기면 지금 있는 파일로 그대로 실행한다.
-- 실행기(.bat)는 실행 중에 바꾸면 깨질 수 있어 여기서 바꾸지 않는다.
+- 지금 실행 중인 실행기(자산대시보드_실행하기.bat)는 바꾸면 깨질 수 있어 건드리지 않는다.
 """
 import os
 import sys
@@ -12,7 +12,7 @@ import urllib.request
 REPO = "leesumin423/zzi_ori"
 BRANCH = "claude/modest-dijkstra-x47az6"
 FOLDER = "자산대시보드"
-FILES = ["asset_dashboard.py", "excel_fix.py", "dashboard.html", "updater.py", "README.md"]
+FILES = ["asset_dashboard.py", "excel_fix.py", "dashboard.html", "updater.py", "README.md", "엑셀_보정하기.bat"]
 BASE = os.path.dirname(os.path.abspath(__file__))
 
 

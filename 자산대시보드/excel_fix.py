@@ -163,6 +163,10 @@ def finalize_package(z, replaced):
                 else:
                     data = data.replace(b"</workbook>", b'<calcPr fullCalcOnLoad="1"/></workbook>')
             w.writestr(item, data)
+        names = {i.filename for i in z.infolist()}
+        for name, data in replaced.items():          # 새로 만든 시트 등
+            if name not in names:
+                w.writestr(name, data)
     return out.getvalue()
 
 
@@ -475,48 +479,36 @@ def plan_sheet(ws, wv, date, mkt, tmap, alias, fx):
                         add(f"{L(cy)}{r}", "fml", f"={L(cx)}{r}*{L(cq)}{r}*{fq}", d * q * fq)
                         if fx_abs and has(cz):
                             add(f"{L(cz)}{r}", "fml", f"={L(cy)}{r}*{fx_abs}", d * q * fq * fx)
+    # 매도 칸 원화환산도 고정 환율 대신 분기말 환율로
+    if fx_abs:
+        sh = next((r for r in range(hdr + 1, ws.max_row + 1) if ws.cell(r, name_c).value == "주식명"), None)
+        kc = next((c for c in range(1, 30) if sh and str(ws.cell(sh, c).value or "").strip() == "원화환산"), None)
+        if sh and kc:
+            for r in range(sh + 1, _section(ws, sh + 1)):
+                fml = ws.cell(r, kc).value
+                if isinstance(fml, str) and re.fullmatch(r"=\s*[A-Z]+\d+\s*\*\s*1[34]\d0", fml):
+                    pv = num(wv.cell(r, kc).value)
+                    add(f"{L(kc)}{r}", "fml", re.sub(r"1[34]\d0$", fx_abs, fml), pv / 1400 * fx if pv is not None and "1400" in fml else None,
+                        why=f"매도 {ws.cell(r, name_c).value} 원화환산 고정환율 → 분기말 환율" if ws.cell(r, name_c).value else "")
     return changes, notes
 
 
 # ─────────────────────────── 실행 ───────────────────────────
 
-def fix_portfolio(path, mkt, tmap, alias, decrypt, sheet_date, out_dir, save=True, log=print, get_password=None):
-    """path 엑셀을 고쳐 같은 자리에 저장(원본은 out_dir/백업). 반환: 보고서 dict"""
-    raw, plain, enc = decrypt(path)
-    wbf = openpyxl.load_workbook(io.BytesIO(plain))
-    wbv = openpyxl.load_workbook(io.BytesIO(plain), data_only=True)
-    z = zipfile.ZipFile(io.BytesIO(plain))
-    paths = sheet_paths(z)
-    replaced, report = {}, []
-    today = dt.date.today()
-    for ws in wbf.worksheets:
-        if not ws.title.startswith("미국주식_"):
-            continue
-        date = sheet_date(ws.title)
-        if not date or date >= today:
-            continue
-        fx, _ = mkt.fx(date)
-        log(f"  {ws.title} ({date}) 확인 중…")
-        changes, notes = plan_sheet(ws, wbv[ws.title], date, mkt, tmap, alias, fx)
-        report.append(dict(sheet=ws.title, date=date.isoformat(), fx=fx, changes=[dict(cell=c[0], why=c[4]) for c in changes if c[4]], notes=notes))
-        if not changes:
-            continue
-        sx = SheetXML(z.read(paths[ws.title]), ws)
-        for ref, kind, val, cached, _ in changes:
-            if kind == "num":
-                sx.set_number(ref, val)
-            elif kind == "fml":
-                sx.set_formula(ref, val, cached)
-            elif kind == "clear":
-                sx.clear(ref)
-            else:
-                sx.set_text(ref, val)
-        replaced[paths[ws.title]] = sx.tobytes()
-    total = sum(len(s["changes"]) for s in report)
-    result = dict(file=os.path.basename(path), total=total, sheets=report, saved=False,
-                  dividends=dividend_changes(wbv, mkt, tmap, sheet_date, today))
-    if not replaced or not save:
-        return result
+def apply_changes(sx, changes):
+    for ref, kind, val, cached, _ in changes:
+        if kind == "num":
+            sx.set_number(ref, val)
+        elif kind == "fml":
+            sx.set_formula(ref, val, cached)
+        elif kind == "clear":
+            sx.clear(ref)
+        else:
+            sx.set_text(ref, val)
+
+
+def save_package(path, raw, z, replaced, enc, get_password, out_dir, tag="보정전"):
+    """수정본을 같은 비밀번호로 잠가 원래 자리에 저장. 원본은 out_dir/백업. 반환: 백업 경로"""
     new_plain = finalize_package(z, replaced)
     openpyxl.load_workbook(io.BytesIO(new_plain))          # 깨지지 않았는지 다시 열어 확인
     if enc:
@@ -533,15 +525,697 @@ def fix_portfolio(path, mkt, tmap, alias, decrypt, sheet_date, out_dir, save=Tru
     bdir = os.path.join(out_dir, "백업")
     os.makedirs(bdir, exist_ok=True)
     stem, ext = os.path.splitext(os.path.basename(path))
-    backup = os.path.join(bdir, f"{stem}_보정전_{dt.datetime.now():%Y%m%d-%H%M%S}{ext}")
+    backup = os.path.join(bdir, f"{stem}_{tag}_{dt.datetime.now():%Y%m%d-%H%M%S}{ext}")
     with open(backup, "wb") as f:
         f.write(raw)
+    old = sorted((f for f in os.listdir(bdir) if f.startswith(stem + "_")), reverse=True)
+    for f in old[30:]:                                     # 백업은 최근 30개만 남김
+        try:
+            os.remove(os.path.join(bdir, f))
+        except OSError:
+            pass
     tmp = path + ".tmp"
     with open(tmp, "wb") as f:
         f.write(new_raw)
-    os.replace(tmp, path)
-    result.update(saved=True, backup=backup)
+    try:
+        os.replace(tmp, path)
+    except PermissionError:
+        os.remove(tmp)
+        raise
+    return backup
+
+
+def month_cols(ws, max_row=12):
+    """'1월'~'12월' 머리글 → {월: 열번호}, 머리글 행"""
+    for r in range(1, max_row + 1):
+        cols = {}
+        for c in range(1, 30):
+            v = ws.cell(r, c).value
+            m = re.fullmatch(r"\s*(\d{1,2})\s*월\s*", str(v or ""))
+            if m and 1 <= int(m.group(1)) <= 12 and int(m.group(1)) not in cols:
+                cols[int(m.group(1))] = c
+        if len(cols) >= 6:
+            return cols, r
+    return {}, None
+
+
+def month_end(y, m):
+    return dt.date(y + (m == 12), m % 12 + 1, 1) - dt.timedelta(days=1)
+
+
+def plan_div_fx(ws, wv, year, mkt, today):
+    """배당시트 '월말 환율' 줄을 서울외국환중개 월말 매매기준율로"""
+    changes, notes = [], []
+    cols, _ = month_cols(ws)
+    fx_row = next((r for r in range(1, ws.max_row + 1) for c in range(1, 7)
+                   if str(ws.cell(r, c).value or "").replace(" ", "") == "월말환율"), None)
+    if not cols or not fx_row:
+        return changes, ["'월말 환율' 줄이나 월 머리글을 찾지 못해 건너뜀"]
+    for m, c in sorted(cols.items()):
+        d = month_end(year, m)
+        if d >= today:
+            continue
+        fx, fd = mkt.fx(d)
+        if not fx:
+            notes.append(f"{m}월말 환율을 받지 못함")
+            continue
+        old = num(wv.cell(fx_row, c).value)
+        if old is None or abs(old - fx) > 0.05:
+            changes.append((f"{get_column_letter(c)}{fx_row}", "num", fx, None, f"{m}월말 환율 {old} → {fx} ({fd}, 서울외국환중개)"))
+    return changes, notes
+
+
+def plan_kr_closes(ws, wv, mkt, resolve, today):
+    """전체주식현황_YY년말: 'NN년 종가' 열을 그해 마지막 거래일 종가로"""
+    changes, notes = [], []
+    hdr = next((r for r in range(1, 6) if any(str(ws.cell(r, c).value or "").strip() == "주식명" for c in range(1, 12))), None)
+    if not hdr:
+        return changes, ["머리글(주식명)을 찾지 못해 건너뜀"]
+    name_c = next(c for c in range(1, 12) if str(ws.cell(hdr, c).value or "").strip() == "주식명")
+    ycols = []
+    for c in range(1, 20):
+        m = re.fullmatch(r"\s*(\d{2})\s*년\s*종가\s*", str(ws.cell(hdr, c).value or ""))
+        if m:
+            d = dt.date(2000 + int(m.group(1)), 12, 31)
+            if d < today:
+                ycols.append((c, d))
+    if not ycols:
+        return changes, ["'NN년 종가' 열이 없어 건너뜀"]
+    for r in range(hdr + 1, ws.max_row + 1):
+        nm = ws.cell(r, name_c).value
+        if not isinstance(nm, str) or not nm.strip():
+            continue
+        code = resolve(nm.strip())
+        if not code:
+            notes.append(f"{nm.strip()}: 종목코드를 찾지 못해 건너뜀")
+            continue
+        for c, d in ycols:
+            p = mkt.kr_close(code, d) if hasattr(mkt, "kr_close") else None
+            if p is None:
+                p = mkt.close_on(code, d)
+            if p is None:
+                continue
+            p = round(p)
+            old = num(wv.cell(r, c).value)
+            if old is None or abs(old - p) > max(1, 0.002 * p):
+                changes.append((f"{get_column_letter(c)}{r}", "num", p, None,
+                                f"{nm.strip()}({code}) {d.year}년 종가 {old} → {p:,}"))
+    return changes, notes
+
+
+def fix_plan(plain, mkt, tmap, alias, sheet_date, log=print, resolve_kr=None, today=None):
+    """복호화된 엑셀 바이트에서 고칠 곳을 찾는다. 반환: (zip, 바뀐 시트 파트, 시트별 보고, 값 통합문서)"""
+    wbf = openpyxl.load_workbook(io.BytesIO(plain))
+    wbv = openpyxl.load_workbook(io.BytesIO(plain), data_only=True)
+    z = zipfile.ZipFile(io.BytesIO(plain))
+    paths = sheet_paths(z)
+    replaced, report = {}, []
+    today = today or dt.date.today()
+    for ws in wbf.worksheets:
+        title = ws.title
+        fx = None
+        if title.startswith("미국주식_"):
+            date = sheet_date(title)
+            if not date or date >= today:
+                continue
+            fx, _ = mkt.fx(date)
+            log(f"  {title} ({date}) 확인 중…")
+            changes, notes = plan_sheet(ws, wbv[title], date, mkt, tmap, alias, fx)
+        elif re.fullmatch(r"배당시트\((\d{2})\)", title):
+            year = 2000 + int(re.fullmatch(r"배당시트\((\d{2})\)", title).group(1))
+            date = dt.date(year, 12, 31)
+            log(f"  {title} 월말 환율 확인 중…")
+            changes, notes = plan_div_fx(ws, wbv[title], year, mkt, today)
+        elif re.fullmatch(r"전체주식현황_(\d{2})년\s*말", title) and resolve_kr:
+            date = dt.date(2000 + int(re.search(r"(\d{2})", title).group(1)), 12, 31)
+            log(f"  {title} 연말 종가 확인 중…")
+            changes, notes = plan_kr_closes(ws, wbv[title], mkt, resolve_kr, today)
+        else:
+            continue
+        report.append(dict(sheet=title, date=date.isoformat(), fx=fx, changes=[dict(cell=c[0], why=c[4]) for c in changes if c[4]], notes=notes))
+        if not changes:
+            continue
+        sx = SheetXML(z.read(paths[title]), ws)
+        apply_changes(sx, changes)
+        replaced[paths[title]] = sx.tobytes()
+    return z, replaced, report, wbv
+
+
+def fix_portfolio(path, mkt, tmap, alias, decrypt, sheet_date, out_dir, save=True, log=print, get_password=None,
+                  resolve_kr=None, txs=None, today=None):
+    """path 엑셀을 고쳐 같은 자리에 저장(원본은 out_dir/백업). 반환: 보고서 dict
+    txs([(번호, 매수·매도 기록)])를 주면 끝난 분기의 시트가 없을 때 새로 만들고 그 기록을 반영한다."""
+    raw, plain, enc = decrypt(path)
+    today = today or dt.date.today()
+    created = []
+    if txs is not None:
+        plain, created = add_quarter_sheets(plain, txs, sheet_date, tmap, alias, today, log)
+    z, replaced, report, wbv = fix_plan(plain, mkt, tmap, alias, sheet_date, log, resolve_kr, today)
+    total = sum(len(s["changes"]) for s in report)
+    result = dict(file=os.path.basename(path), total=total, sheets=report, saved=False, created=created,
+                  dividends=dividend_changes(wbv, mkt, tmap, sheet_date, today))
+    if not (replaced or created) or not save:
+        return result
+    result.update(saved=True, backup=save_package(path, raw, z, replaced, enc, get_password, out_dir))
     return result
+
+
+# ─────────────────────────── 끝난 분기 시트 자동 생성 ───────────────────────────
+
+def quarter_ends(after, today):
+    """after 다음부터 오늘 전까지 끝난 분기말 날짜들"""
+    out, y = [], after.year
+    while True:
+        for m in (3, 6, 9, 12):
+            d = month_end(y, m)
+            if d >= today:
+                return out
+            if d > after:
+                out.append(d)
+        y += 1
+
+
+def quarter_title(d, like):
+    """기존 시트 이름 모양을 따라: '미국주식_26년 3분기말' / 4분기는 '미국주식_26년말'"""
+    sp = " " if re.search(r"\d{2}년 \d분기", like or "") or not like else ""
+    if d.month == 12:
+        return f"미국주식_{d:%y}년말"
+    return f"미국주식_{d:%y}년{sp}{d.month // 3}분기말"
+
+
+def _section(ws, start, stop_words=("합계",)):
+    for r in range(start, ws.max_row + 1):
+        if any(ws.cell(r, c).value in stop_words for c in range(1, 4)):
+            return r
+    return ws.max_row + 1
+
+
+_REF = re.compile(r"(?<![A-Za-z0-9_.'\"])(!)?(\$?)([A-Z]{1,3})(\$?)(\d+)(?::(\$?)([A-Z]{1,3})(\$?)(\d+))?(?![A-Za-z0-9_(])")
+
+
+def shift_refs(text, new, grow, first):
+    """수식·범위 글자에서 행 번호를 new(행)으로 옮긴다. 다른 시트 참조('시트'!A1)와 "글자"는 그대로.
+    grow(끝행) → 바로 아래에 줄이 끼면 늘릴 줄 수: first 행 이상에서 시작하는 범위만 늘림(합계 SUM 등)."""
+    out, i = [], 0
+    for part in re.split(r'("[^"]*")', text):
+        if part.startswith('"'):
+            out.append(part)
+            continue
+
+        def rep(m):
+            if m.group(1):
+                return m.group(0)
+            a = f"{m.group(2)}{m.group(3)}{m.group(4)}{new(int(m.group(5)))}"
+            if m.group(7) is None:
+                return a
+            s, e = int(m.group(5)), int(m.group(9))
+            ne = new(e) + (grow(e) if first <= s <= e else 0)
+            return f"{a}:{m.group(6)}{m.group(7)}{m.group(8)}{ne}"
+        out.append(_REF.sub(rep, part))
+    return "".join(out)
+
+
+def insert_rows(sx, inserts, first, last_col, no_grow=None):
+    """sx 시트에 줄을 끼워 넣는다. inserts: {원래 행 a: [새 줄 값 dict…]} (a 행 앞에 들어감, 서식·수식은 a-1 행을 따름).
+    no_grow: {a: {열 글자: 늘릴 줄 수}} — a 에 끼운 줄 바로 위에서 끝나는 병합칸 중 이 열에서 시작하는 것은
+             그 수만큼만 늘림(새 계좌 줄은 계좌 병합에, 섹터 병합엔 넣지 않음)
+    반환: {(a, k): 새 행 번호}"""
+    from openpyxl.formula.translate import Translator
+    E = sx.et
+    for row in list(sx.rows.values()):                        # 공유수식은 미리 풀어 둔다
+        for c in row.findall(f"{{{NS}}}c"):
+            f = c.find(f"{{{NS}}}f")
+            if f is not None and f.get("t") == "shared":
+                sx._unshare(f.get("si"))
+    cnt = {a: len(v) for a, v in inserts.items() if v}
+    new = lambda r: r + sum(n for a, n in cnt.items() if a <= r)
+    grow = lambda e: cnt.get(e + 1, 0)
+    sh = lambda t: shift_refs(t, new, grow, first)
+    for row in sorted(sx.rows.values(), key=lambda e: -int(e.get("r"))):
+        rn = int(row.get("r"))
+        row.set("r", str(new(rn)))
+        for c in row.findall(f"{{{NS}}}c"):
+            col = re.match(r"[A-Z]+", c.get("r")).group(0)
+            c.set("r", f"{col}{new(rn)}")
+            f = c.find(f"{{{NS}}}f")
+            if f is not None and f.text:
+                f.text = sh(f.text)
+    no_grow = no_grow or {}
+    for el in sx.root.iter():
+        if el is sx.data_el or el.tag == f"{{{NS}}}c" or el.tag == f"{{{NS}}}row":
+            continue
+        for at in ("ref", "sqref"):
+            if el.get(at) and el.tag != f"{{{NS}}}f":
+                vals = []
+                for x in el.get(at).split():
+                    g = grow
+                    if el.tag == f"{{{NS}}}mergeCell":
+                        c0 = re.match(r"\$?([A-Z]+)", x).group(1)
+                        g = lambda e, c0=c0: no_grow.get(e + 1, {}).get(c0, grow(e))
+                    vals.append(shift_refs(x, new, g, first))
+                el.set(at, " ".join(vals))
+        if el.tag in (f"{{{NS}}}formula", f"{{{NS}}}formula1", f"{{{NS}}}formula2") and el.text:
+            el.text = sh(el.text)
+    sx.rows = {int(r.get("r")): r for r in sx.data_el.findall(f"{{{NS}}}row")}
+    placed = {}
+    for a in sorted(cnt):
+        tpl_r = new(a - 1)
+        tpl = sx.rows.get(tpl_r)
+        prev = tpl
+        for k, vals in enumerate(inserts[a]):
+            rn = new(a - 1) + 1 + k
+            row = E.Element(f"{{{NS}}}row", r=str(rn))
+            for at in ("s", "customFormat", "ht", "customHeight"):
+                if tpl is not None and tpl.get(at):
+                    row.set(at, tpl.get(at))
+            for c in (tpl.findall(f"{{{NS}}}c") if tpl is not None else []):
+                col = re.match(r"[A-Z]+", c.get("r")).group(0)
+                if column_index_from_string(col) > last_col:
+                    continue
+                nc = E.SubElement(row, f"{{{NS}}}c", r=f"{col}{rn}")
+                if c.get("s"):
+                    nc.set("s", c.get("s"))
+                f = c.find(f"{{{NS}}}f")
+                if f is not None and f.text and col not in vals:
+                    E.SubElement(nc, f"{{{NS}}}f").text = Translator("=" + f.text, origin=f"{col}{tpl_r}").translate_formula(f"{col}{rn}")[1:]
+            (prev if prev is not None else sx.data_el[-1]).addnext(row)
+            prev = row
+            sx.rows[rn] = row
+            for col, v in vals.items():
+                if v is None:
+                    continue
+                if isinstance(v, str):
+                    sx.set_text(f"{col}{rn}", v)
+                else:
+                    sx.set_number(f"{col}{rn}", v)
+            placed[(a, k)] = rn
+    return placed
+
+
+def build_quarter_sheet(z, wbf, wbv, paths, src_title, new_title, date, txs, tmap, alias):
+    """src 시트를 복사해 date 기준 새 분기 시트를 만들고, (src 기준일, date] 사이 매수·매도를 반영.
+    반환: (파트 dict, 반영한 기록 번호들, 참고 메모들)"""
+    ws, wv = wbf[src_title], wbv[src_title]
+    sx = SheetXML(z.read(paths[src_title]), ws)
+    notes, used = [], []
+    hdr = next((r for r in range(1, 10) if any(ws.cell(r, c).value == "주식명" for c in range(1, 30))), None)
+    if not hdr:
+        raise ValueError(f"{src_title}: 표 머리글(주식명)을 찾지 못함")
+    col = {}
+    for c in range(1, 30):
+        v = ws.cell(hdr, c).value
+        if isinstance(v, str):
+            col.setdefault(v.strip(), c)
+    L = get_column_letter
+    name_c, qty_c, avg_c, brk_c = col["주식명"], col["주식수"], col["평단"], col.get("증권사")
+    end = _section(ws, hdr + 1, ("합계", "매도"))
+    rows, broker = [], None
+    for r in range(hdr + 1, end):
+        if brk_c and isinstance(ws.cell(r, brk_c).value, str) and ws.cell(r, brk_c).value.strip():
+            broker = ws.cell(r, brk_c).value.strip()
+        nm = ws.cell(r, name_c).value
+        q = num(wv.cell(r, qty_c).value)
+        if isinstance(nm, str) and nm.strip() and q is not None:
+            key = re.sub(r"\s+", " ", nm).strip().upper()
+            rows.append(dict(r=r, name=nm.strip(), ticker=tmap.get(key) or (alias.get(nm.strip()) or "").upper() or None,
+                             broker=broker or "", q=q, a=num(wv.cell(r, avg_c).value) or 0, touched=False))
+
+    def find(t):
+        tk = (t.get("ticker") or "").upper() or tmap.get(re.sub(r"\s+", " ", t.get("name") or "").strip().upper())
+        same = [h for h in rows if (tk and h["ticker"] == tk) or (not tk and _key(h["name"]) == _key(t.get("name")))]
+        kb = _key(t.get("broker"))
+        by = [h for h in same if kb and (kb in _key(h["broker"]) or _key(h["broker"]) in kb)]
+        return tk, same, by
+
+    sells = []
+    for i, t in sorted(txs, key=lambda x: x[1]["date"]):
+        q, p = float(t.get("qty") or 0), float(t.get("price") or 0)
+        label = f"{t['date']} {'매수' if t['type'] == 'buy' else '매도'} {t.get('name') or t.get('ticker')} {q:g}주"
+        tk, same, by = find(t)
+        if q <= 0:
+            continue
+        if t["type"] == "buy":
+            if not by and len(same) == 1 and not t.get("broker"):
+                by = same
+            if not by:
+                if not tk:
+                    notes.append(f"{label}: 종목(티커)을 알 수 없어 엑셀엔 못 넣음(대시보드에는 반영됨)")
+                    continue
+                nm = (t.get("name") or tk).strip()
+                br = (t.get("broker") or (same[0]["broker"] if same else "") or "").strip()
+                grp = [x for x in rows if x["r"] and _key(x["broker"]) == _key(br)]
+                if same and not t.get("name"):
+                    nm = same[0]["name"]                           # 다른 계좌에 같은 종목이 있으면 그 이름으로
+                h = dict(r=None, at=(max(x["r"] for x in grp) + 1) if grp else end, newgrp=not grp, name=nm, ticker=tk,
+                         broker=br, q=0.0, a=0.0, touched=True)
+                rows.append(h)
+                tmap.setdefault(re.sub(r"\s+", " ", nm).strip().upper(), tk)
+                notes.append(f"{label}: 새 종목이라 {br or '맨 아래'} 줄 아래에 한 줄 추가")
+                by = [h]
+            h = by[0]
+            cost = h["q"] * h["a"] + q * p
+            h["q"] += q; h["a"] = cost / h["q"]; h["touched"] = True
+        else:
+            if not by:
+                by = [h for h in same if h["q"] > 1e-9]
+            if not by:
+                notes.append(f"{label}: 보유 줄을 찾지 못해 엑셀엔 못 넣음(대시보드에는 반영됨)")
+                continue
+            h = by[0]
+            qq = min(q, h["q"])
+            if qq < q:
+                notes.append(f"{label}: 보유 {h['q']:g}주보다 많아 {qq:g}주만 반영")
+            sells.append(dict(broker=h["broker"], name=h["name"], q=qq, buy=h["a"], sell=p))
+            h["q"] -= qq; h["touched"] = True
+            if h["q"] <= 1e-9:
+                notes.append(f"{h['name']}({h['broker']}) 전량 매도 → 0주로 남겨 둠(줄은 직접 지워도 됨)")
+        used.append(i)
+    for h in rows:
+        if h["touched"] and h["r"]:
+            sx.set_number(f"{L(qty_c)}{h['r']}", round(h["q"], 6))
+            sx.set_number(f"{L(avg_c)}{h['r']}", round(h["a"], 4))
+
+    # 매도 칸: 이번 분기 매도만 남긴다
+    sh = next((r for r in range(end, ws.max_row + 1) if ws.cell(r, name_c).value == "주식명"), None)
+    if sh:
+        scol = {}
+        for c in range(1, 30):
+            v = ws.cell(sh, c).value
+            if isinstance(v, str):
+                scol.setdefault(v.strip(), c)
+        s_end = _section(ws, sh + 1)
+        data_rows = list(range(sh + 1, s_end))
+        keep = {scol.get(k) for k in ("총 수익", "원화환산")} - {None}
+        label_c = 1
+        for r in data_rows:
+            for c in range(2, 12):
+                v = ws.cell(r, c).value
+                if c in keep or v is None or c == label_c:
+                    continue
+                if isinstance(v, str) and v.startswith("="):
+                    continue
+                sx.clear(f"{L(c)}{r}")
+        bq, bb, bs = scol.get("주식수"), scol.get("매수가격"), scol.get("매도가격")
+        pc, kc = scol.get("총 수익"), scol.get("원화환산")
+        mul = None
+        for r in data_rows:
+            f = ws.cell(r, kc).value if kc else None
+            if isinstance(f, str) and f.startswith("="):
+                mul = re.sub(r"^=\s*[A-Z]+\d+", "", f)
+                break
+        if len(sells) > len(data_rows):
+            notes.append(f"매도 {len(sells)}건 중 {len(data_rows)}건만 매도 칸에 들어감(칸 부족) — 나머지는 줄을 늘려 직접 입력")
+        last_b = None
+        for r, x in zip(data_rows, sells):
+            if brk_c and scol.get("증권사") and x["broker"] != last_b:
+                sx.set_text(f"{L(scol['증권사'])}{r}", x["broker"]); last_b = x["broker"]
+            sx.set_text(f"{L(name_c)}{r}", x["name"])
+            if bq: sx.set_number(f"{L(bq)}{r}", round(x["q"], 6))
+            if bb: sx.set_number(f"{L(bb)}{r}", round(x["buy"], 4))
+            if bs: sx.set_number(f"{L(bs)}{r}", round(x["sell"], 4))
+            if pc and bq and bb and bs:
+                f = ws.cell(r, pc).value
+                if not (isinstance(f, str) and f.startswith("=")):
+                    sx.set_formula(f"{L(pc)}{r}", f"{L(bq)}{r}*({L(bs)}{r}-{L(bb)}{r})", x["q"] * (x["sell"] - x["buy"]))
+            if kc and pc and mul is not None:
+                f = ws.cell(r, kc).value
+                if not (isinstance(f, str) and f.startswith("=")):
+                    sx.set_formula(f"{L(kc)}{r}", f"{L(pc)}{r}{mul}")
+    # 새 종목 줄 끼워 넣기 (새로 만든 시트라 다른 시트에서 이 시트를 가리키는 수식이 없어 안전)
+    added = [h for h in rows if h["r"] is None and h["q"] > 1e-9]
+    if added:
+        last_col = 1
+        while last_col < 40 and ws.cell(hdr, last_col + 1).value not in (None, ""):
+            last_col += 1
+        price_c = next((c for c in range(1, last_col + 1) if "종가" in str(ws.cell(hdr, c).value or "")), None)
+        ins, keep = {}, {}
+        added.sort(key=lambda h: (h["at"], h["newgrp"]))      # 같은 자리면 기존 계좌 줄을 먼저, 새 계좌 줄은 뒤에
+        for h in added:
+            k = keep.setdefault(h["at"], {})
+            if name_c > 1:
+                k[L(name_c - 1)] = 0                              # 섹터 병합은 늘리지 않음
+            if brk_c:
+                k[L(brk_c)] = k.get(L(brk_c), 0) + (0 if h["newgrp"] else 1)
+            vals = {L(name_c): h["name"], L(qty_c): round(h["q"], 6), L(avg_c): round(h["a"], 4)}
+            if brk_c:
+                vals[L(brk_c)] = h["broker"] if h["newgrp"] and h["broker"] else None
+            if price_c:
+                vals[L(price_c)] = None                       # 종가는 이어지는 보정이 채움
+            for c in range(1, last_col + 1):                  # 섹터·메모 등 글자 칸은 비움
+                vals.setdefault(L(c), None)
+            for c in range(1, last_col + 1):
+                f = ws.cell(h["at"] - 1, c).value
+                if isinstance(f, str) and f.startswith("=") and c != price_c:
+                    vals.pop(L(c))                             # 수식 칸은 윗줄 수식을 따름
+            if brk_c and not (h["newgrp"] and h["broker"]):
+                vals[L(brk_c)] = None
+            ins.setdefault(h["at"], []).append(vals)
+        insert_rows(sx, ins, hdr + 1, last_col, keep)
+    # 제목·머리글 날짜는 이어지는 보정(plan_sheet)이 시트 이름 기준으로 맞춘다
+    return add_sheet_part(z, sx, new_title, after_title=src_title), used, notes, [
+        dict(name=h["name"], ticker=h["ticker"], broker=h["broker"]) for h in added]
+
+
+def add_quarter_sheets(plain, txs, sheet_date, tmap, alias, today, log=print):
+    """마지막 '미국주식_' 시트 뒤로 끝난 분기가 있으면 시트를 차례로 만든다. 반환: (새 엑셀 바이트, 만든 시트 목록)"""
+    created = []
+    while True:
+        wbf = openpyxl.load_workbook(io.BytesIO(plain))
+        us = sorted((sheet_date(n), i, n) for i, n in enumerate(wbf.sheetnames)
+                    if n.startswith("미국주식_") and sheet_date(n))
+        if not us:
+            return plain, created
+        last_d, _, last_t = us[-1]
+        ends = quarter_ends(last_d, today)
+        if not ends:
+            return plain, created
+        d = ends[0]
+        title = quarter_title(d, last_t)
+        if title in wbf.sheetnames or sheet_date(title) != d:
+            return plain, created
+        win = [(i, t) for i, t in txs if last_d.isoformat() < t["date"][:10] <= d.isoformat()]
+        log(f"  {title} 새로 만드는 중… ({last_t} 복사, 그 사이 매수·매도 {len(win)}건 반영)")
+        wbv = openpyxl.load_workbook(io.BytesIO(plain), data_only=True)
+        z = zipfile.ZipFile(io.BytesIO(plain))
+        parts, used, notes, added = build_quarter_sheet(z, wbf, wbv, sheet_paths(z), last_t, title, d, win, tmap, alias)
+        plain = finalize_package(z, parts)
+        created.append(dict(sheet=title, date=d.isoformat(), source=last_t, used=used, trades=len(used), notes=notes,
+                            added=added))
+
+
+# ─────────────────────────── 배당 입력 → 배당시트 ───────────────────────────
+
+LBL = {"hold": "총보유액", "qty": "총보유주", "div": "총배당금(세후)", "dps": "주당배당금"}
+
+
+def div_blocks(ws):
+    """배당시트의 종목 블록: [{row(총 보유액 행), name, broker, rows{hold,qty,div,dps}}]"""
+    lab_c = None
+    for r in range(1, min(ws.max_row, 40) + 1):
+        for c in range(1, 10):
+            if str(ws.cell(r, c).value or "").replace(" ", "") == LBL["hold"]:
+                lab_c = c
+                break
+        if lab_c:
+            break
+    if not lab_c:
+        return [], None
+    name_c, brk_c = lab_c - 2, lab_c - 1
+    out, last_name = [], None
+    for r in range(1, ws.max_row + 1):
+        if str(ws.cell(r, lab_c).value or "").replace(" ", "") != LBL["hold"]:
+            continue
+        nm = ws.cell(r, name_c).value
+        if isinstance(nm, str) and nm.strip():
+            last_name = nm.strip()
+        rows = {"hold": r}
+        for k in ("qty", "div", "dps"):
+            rows[k] = next((rr for rr in range(r + 1, r + 6) if str(ws.cell(rr, lab_c).value or "").replace(" ", "") == LBL[k]), None)
+        out.append(dict(row=r, name=last_name, broker=str(ws.cell(r, brk_c).value or "").strip(), rows=rows))
+    return out, lab_c
+
+
+def _key(x):
+    return re.sub(r"[^0-9A-Z가-힣&]", "", str(x or "").upper())
+
+
+def match_block(blocks, ticker, name, broker, tmap, alias):
+    want = {_key(ticker), _key(name)} - {""}
+    cands = []
+    for b in blocks:
+        bn = b["name"] or ""
+        keys = {_key(bn), _key(tmap.get(re.sub(r"\s+", " ", bn).strip().upper())), _key(alias.get(bn))} - {""}
+        ok = bool(keys & want)
+        if not ok and ticker and len(_key(bn)) == len(_key(ticker)) >= 3 and sorted(_key(bn)) == sorted(_key(ticker)):
+            ok = True                                    # 철자 순서만 다른 경우(예: 티커 오타)
+        if ok:
+            cands.append(b)
+    if not cands:
+        return None
+    if broker:
+        kb = _key(broker)
+        for b in cands:
+            if kb and kb in _key(b["broker"]):
+                return b
+    return cands[0]
+
+
+def copy_div_sheet(z, wbf, paths, src_title, new_title, year):
+    """지난해 배당시트를 복사해 새 해 시트를 만든다(월별 입력값만 비움). 반환: (새 파트 dict, 새 시트 경로)"""
+    from lxml import etree
+    src_path = paths[src_title]
+    nums = [int(m.group(1)) for n in z.namelist() for m in [re.fullmatch(r"xl/worksheets/sheet(\d+)\.xml", n)] if m]
+    new_path = f"xl/worksheets/sheet{max(nums) + 1}.xml"
+    ws = wbf[src_title]
+    sx = SheetXML(z.read(src_path), ws)
+    cols, _ = month_cols(ws)
+    blocks, lab_c = div_blocks(ws)
+    clear_rows = set()
+    for b in blocks:
+        clear_rows |= {v for v in b["rows"].values() if v}
+    fx_row = next((r for r in range(1, ws.max_row + 1) for c in range(1, 7)
+                   if str(ws.cell(r, c).value or "").replace(" ", "") == "월말환율"), None)
+    if fx_row:
+        clear_rows.add(fx_row)
+    for r in clear_rows:
+        for c in cols.values():
+            if ws.cell(r, c).value is not None:
+                sx.clear(f"{get_column_letter(c)}{r}")
+    for r in range(1, 4):                                # 제목의 연도
+        for c in range(1, 8):
+            v = ws.cell(r, c).value
+            if isinstance(v, str) and re.search(r"\d{4}\s*년", v):
+                sx.set_text(f"{get_column_letter(c)}{r}", re.sub(r"\d{4}(\s*년)", f"{year}\\1", v, count=1))
+    return add_sheet_part(z, sx, new_title, new_path=new_path), new_path
+
+
+def add_sheet_part(z, sx, new_title, after_title=None, new_path=None):
+    """복사해 고친 시트 XML(sx)을 통합문서에 새 시트로 붙인다. 반환: 바뀐/새 파트 dict
+    after_title 이 있으면 그 시트 바로 뒤에, 없으면 맨 끝에 넣는다."""
+    from lxml import etree
+    if new_path is None:
+        nums = [int(m.group(1)) for n in z.namelist() for m in [re.fullmatch(r"xl/worksheets/sheet(\d+)\.xml", n)] if m]
+        new_path = f"xl/worksheets/sheet{max(nums) + 1}.xml"
+    root = sx.root
+    for el in list(root.iter()):                         # 원본 시트의 관계(인쇄설정·그림 등)는 가져가지 않음
+        if el.tag in (f"{{{NS}}}drawing", f"{{{NS}}}legacyDrawing", f"{{{NS}}}tableParts"):
+            el.getparent().remove(el)
+            continue
+        for a in [a for a in el.attrib if a.startswith(f"{{{RNS}}}")]:
+            del el.attrib[a]
+        if el.tag == f"{{{NS}}}sheetView":
+            el.attrib.pop("tabSelected", None)
+    parts = {new_path: sx.tobytes()}
+    wb_xml = etree.fromstring(z.read("xl/workbook.xml"))
+    rels = etree.fromstring(z.read("xl/_rels/workbook.xml.rels"))
+    rid_n = max(int(re.sub(r"\D", "", r.get("Id")) or 0) for r in rels) + 1
+    rel = etree.SubElement(rels, rels[0].tag, Id=f"rId{rid_n}",
+                           Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet",
+                           Target=new_path.replace("xl/", "", 1))
+    sheets = wb_xml.find(f"{{{NS}}}sheets")
+    sid = max(int(x.get("sheetId")) for x in sheets) + 1
+    el = etree.Element(f"{{{NS}}}sheet", name=new_title, sheetId=str(sid))
+    el.set(f"{{{RNS}}}id", rel.get("Id"))
+    pos = len(sheets)
+    if after_title:
+        pos = next((i + 1 for i, x in enumerate(sheets) if x.get("name") == after_title), pos)
+    sheets.insert(pos, el)
+    dn = wb_xml.find(f"{{{NS}}}definedNames")              # 시트 순서 번호로 걸린 이름(인쇄영역 등) 밀어주기
+    if dn is not None:
+        for d in dn:
+            if d.get("localSheetId") is not None and int(d.get("localSheetId")) >= pos:
+                d.set("localSheetId", str(int(d.get("localSheetId")) + 1))
+    bv = wb_xml.find(f"{{{NS}}}bookViews")
+    if bv is not None:
+        for v in bv:
+            for a in ("activeTab", "firstSheet"):
+                if v.get(a) is not None and int(v.get(a)) >= pos:
+                    v.set(a, str(int(v.get(a)) + 1))
+    parts["xl/workbook.xml"] = etree.tostring(wb_xml, xml_declaration=True, encoding="UTF-8", standalone=True)
+    parts["xl/_rels/workbook.xml.rels"] = etree.tostring(rels, xml_declaration=True, encoding="UTF-8", standalone=True)
+    ct = z.read("[Content_Types].xml")
+    ct = ct.replace(b"</Types>", f'<Override PartName="/{new_path}" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.worksheet+xml"/></Types>'.encode())
+    parts["[Content_Types].xml"] = ct
+    return parts
+
+
+def write_dividends(path, entries, mkt, tmap, alias, decrypt, out_dir, get_password=None, save=True):
+    """배당 입력을 배당시트(YY)의 그 달 칸에 기록.
+    entries: [{date, ticker, name, broker, amount(세후, 그 통화), qty, cost, dps}]
+    같은 칸에 이미 값이 있으면 '=기존+새금액' 으로 이어 붙인다."""
+    raw, plain, enc = decrypt(path)
+    wbf = openpyxl.load_workbook(io.BytesIO(plain))
+    wbv = openpyxl.load_workbook(io.BytesIO(plain), data_only=True)
+    z = zipfile.ZipFile(io.BytesIO(plain))
+    paths = sheet_paths(z)
+    parts, results, sheets_x = {}, [], {}
+    today = dt.date.today()
+    for e in sorted(entries, key=lambda x: x["date"]):
+        d = dt.date.fromisoformat(e["date"][:10])
+        title = f"배당시트({d.year % 100:02d})"
+        if title not in wbf.sheetnames and title not in paths:
+            prev = sorted([n for n in wbf.sheetnames if re.fullmatch(r"배당시트\(\d{2}\)", n)])
+            if not prev:
+                results.append(dict(e, ok=False, msg="배당시트가 하나도 없어 엑셀에는 기록하지 못함"))
+                continue
+            new_parts, new_path = copy_div_sheet(z, wbf, paths, prev[-1], title, d.year)
+            parts.update(new_parts)
+            paths[title] = new_path
+            src = wbf[prev[-1]]
+            sheets_x[title] = (SheetXML(new_parts[new_path], src), src, None, True)
+            results.append(dict(ok=True, msg=f"{title} 시트를 새로 만들었어요({prev[-1]} 양식 복사, 월별 값은 비움)", info=True))
+        if title not in sheets_x:
+            ws = wbf[title]
+            sheets_x[title] = (SheetXML(z.read(paths[title]), ws), ws, wbv[title], False)
+        sx, ws, wv, fresh = sheets_x[title]
+        blocks, lab_c = div_blocks(ws)
+        cols, _ = month_cols(ws)
+        b = match_block(blocks, e.get("ticker"), e.get("name"), e.get("broker"), tmap, alias)
+        if not b or d.month not in cols:
+            results.append(dict(e, ok=False, msg="배당시트에 이 종목 줄이 없어 대시보드에만 기록"))
+            continue
+        L = get_column_letter(cols[d.month])
+
+        def cur(r):
+            """지금 칸 값(이번 실행에서 쓴 값 우선)"""
+            key = f"{L}{r}"
+            if key in sx.__dict__.setdefault("_mem", {}):
+                return sx._mem[key]
+            if fresh:
+                return (None, None)
+            return (ws.cell(r, cols[d.month]).value, num(wv.cell(r, cols[d.month]).value) if wv else None)
+
+        r = b["rows"]["div"]
+        f, v = cur(r)
+        amt = round(float(e["amount"]), 4)
+        if f is None or f == "":
+            sx.set_number(f"{L}{r}", amt); nf, nv = amt, amt
+        else:
+            base = f[1:] if isinstance(f, str) and f.startswith("=") else repr(f) if num(f) is not None else None
+            if base is None:
+                results.append(dict(e, ok=False, msg=f"{title} {L}{r} 칸에 글자가 있어 기록하지 못함"))
+                continue
+            nf = f"={base}+{amt:g}"; nv = (v or (f if num(f) is not None else 0)) + amt
+            sx.set_formula(f"{L}{r}", nf, nv)
+        sx._mem[f"{L}{r}"] = (nf, nv)
+        for k, val in (("qty", e.get("qty")), ("hold", e.get("cost")), ("dps", e.get("dps"))):
+            rr = b["rows"].get(k)
+            if rr and val and cur(rr)[0] in (None, ""):
+                sx.set_number(f"{L}{rr}", round(float(val), 6 if k == "qty" else 4))
+                sx._mem[f"{L}{rr}"] = (val, val)
+        fx_row = next((x for x in range(1, ws.max_row + 1) for c in range(1, 7)
+                       if str(ws.cell(x, c).value or "").replace(" ", "") == "월말환율"), None)
+        if fx_row and cur(fx_row)[0] in (None, "") and month_end(d.year, d.month) < today:
+            fx, _ = mkt.fx(month_end(d.year, d.month))
+            if fx:
+                sx.set_number(f"{L}{fx_row}", fx); sx._mem[f"{L}{fx_row}"] = (fx, fx)
+        results.append(dict(e, ok=True, msg=f"{title} {b['name']}{('(' + b['broker'] + ')') if b['broker'] else ''} {d.month}월 {L}{r} 칸에 기록"))
+    for title, (sx, *_ ) in sheets_x.items():
+        parts[paths[title]] = sx.tobytes()
+    out = dict(results=results, saved=False)
+    if save and any(x.get("ok") and not x.get("info") for x in results):
+        out.update(saved=True, backup=save_package(path, raw, z, parts, enc, get_password, out_dir, tag="배당입력전"))
+    return out
 
 
 def dividend_changes(wbv, mkt, tmap, sheet_date, today):
@@ -586,6 +1260,10 @@ def dividend_changes(wbv, mkt, tmap, sheet_date, today):
 
 def report_text(res):
     lines = [f"[{res['file']}] 수정 {res['total']}곳" + (f"  (원본 백업: {res.get('backup')})" if res.get("saved") else "")]
+    for c in res.get("created", []):
+        lines.append(f"\n■ 새 시트 {c['sheet']} 만듦 ({c['source']} 복사, 대시보드에 입력한 매수·매도 {c['trades']}건 반영)")
+        for n in c["notes"]:
+            lines.append(f"  [참고] {n}")
     for s in res["sheets"]:
         lines.append(f"\n■ {s['sheet']}  기준일 {s['date']}  환율 {s['fx']}")
         for c in s["changes"]:

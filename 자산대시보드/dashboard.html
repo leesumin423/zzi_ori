@@ -103,7 +103,7 @@ td input.wide{width:120px;text-align:left}
 a.more{display:inline-block;margin-top:8px;font-size:12.5px;color:var(--s1);cursor:pointer;text-decoration:none}
 a.more:hover{text-decoration:underline}
 .tf{display:contents}
-.tf.hide{display:none}
+.tf.hide,.autoBar.hide{display:none}
 .addform label{display:flex;flex-direction:column;font-size:11px;color:var(--ink2);gap:2px}
 .addform input,.addform select{font:inherit;font-size:13px;padding:5px 8px;border:1px solid var(--ring);border-radius:6px;background:var(--surface);color:var(--ink);width:120px}
 .toast{position:fixed;left:50%;bottom:24px;transform:translateX(-50%);background:var(--ink);color:var(--page);padding:10px 16px;border-radius:10px;font-size:13px;opacity:0;transition:opacity .2s;z-index:30;max-width:calc(100% - 32px);pointer-events:none}
@@ -133,6 +133,7 @@ a.more:hover{text-decoration:underline}
   <button data-tab="home" class="on">📊 개요</button><button data-tab="rec">✏️ 기록 입력</button><button data-tab="grow">자산 증식</button><button data-tab="perf">종목 수익</button><button data-tab="broker">증권사·보유</button><button data-tab="div">배당</button><button data-tab="paydebt">급여·대출</button><button data-tab="check">점검</button>
 </nav>
 <section class="tab" data-tab="home">
+  <div class="card autoBar hide" id="autoHome" style="margin-bottom:12px"></div>
   <div class="hero card">
     <div class="hero-main">
       <div class="l">순자산 <span class="sub">(투자자산 − 대출)</span></div>
@@ -156,7 +157,7 @@ a.more:hover{text-decoration:underline}
 </section>
 <section class="tab" data-tab="rec">
 <h2>✏️ 업데이트 기록 — 엑셀 이후 새로 생긴 일 입력</h2>
-<div class="sub">엑셀은 그대로 두고, 앞으로의 매수·매도·배당·급여·대출상환은 여기에 입력하세요. 저장하면 보유수량·평단·평가액·배당·연봉·대출·연도별 분석이 바로 바뀝니다. <span id="txBase"></span></div>
+<div class="sub">엑셀 서식은 손대지 말고, <b>바뀐 것(매수·매도·배당·급여·대출상환)만</b> 여기에 입력하세요. 저장하면 보유수량·평단·평가액·배당·연봉·대출·연도별 분석이 바로 바뀌고, 분기가 끝나면 다음에 켤 때 <b>새 분기 시트가 엑셀에 자동으로</b> 만들어져 매수·매도가 들어갑니다(엑셀에 들어간 기록은 <span class="badge ok" style="display:inline">엑셀 반영</span> 표시). <span id="txBase"></span></div>
 <div class="card">
   <div class="addform" style="margin-top:0;padding-top:0;border-top:0" id="txForm">
     <label>종류<select id="t-type">
@@ -250,6 +251,19 @@ a.more:hover{text-decoration:underline}
 <section class="tab" data-tab="div">
 <h2>주식 소득 — 배당 (기록 vs 자동 계산)</h2>
 <div class="sub">위: 배당시트에 기록한 실수령액. 아래: 지금 보유수량 × 최근 12개월 주당배당금으로 자동 계산한 예상 연배당.</div>
+<div class="card" id="dqCard" style="margin:12px 0">
+  <h3>💰 배당 받은 것 입력 — 체크만 하면 끝</h3>
+  <div class="cap">이 달에 배당이 나오는 종목은 미리 체크되고 금액(세후 = 주식수 × 1주 배당 × (1−세금))이 채워져 있어요. 실제 받은 금액이 다르면 고치고 <b>저장</b>을 누르세요. '엑셀에도 기록'을 켜 두면 엑셀 <b>배당시트(연도)</b>의 그 달 칸(총 배당금·보유주·보유액·주당배당·월말 환율)에 바로 들어가고, 새 해 시트가 없으면 지난해 양식을 복사해 만들어요. 엑셀은 닫아두세요.</div>
+  <div style="display:flex;gap:10px;align-items:center;flex-wrap:wrap;margin-bottom:8px">
+    <label class="sub">받은 달 <input type="month" id="dqMonth" style="font:inherit;font-size:13px;padding:3px 6px;border:1px solid var(--ring);border-radius:6px;background:var(--surface);color:var(--ink)"></label>
+    <label class="sub"><input type="checkbox" id="dqAll"> 배당 안 나오는 달 종목도 보기</label>
+    <label class="sub"><input type="checkbox" id="dqExcel" checked> 엑셀 배당시트에도 기록</label>
+    <span style="flex:1"></span><b id="dqSum" class="sub"></b>
+    <button class="btn pri" id="dqSave">체크한 배당 저장</button>
+  </div>
+  <div class="tbl" style="max-height:420px"><table id="dqTbl"></table></div>
+  <div id="dqOut" class="sub" style="margin-top:8px"></div>
+</div>
 <div class="grid2">
   <div class="card"><h3>월별 배당 실수령 (원, 기록)</h3><div class="legend" id="divLegend"></div><div id="c-div"></div></div>
   <div class="card"><h3>예상 연배당 상위 종목 (세후, 원)</h3><div class="cap" id="fwdCap"></div><div class="tbl" style="max-height:340px"><table id="t-fwd"></table></div></div>
@@ -268,9 +282,10 @@ a.more:hover{text-decoration:underline}
 <section class="tab" data-tab="check">
 <h2>점검 — 연봉 · 대출 · 주식소득</h2>
 <div class="card checks" id="checks"></div>
+<div class="card" id="autoCard"><h3>자동 업데이트</h3><div class="cap">대시보드를 켤 때마다 알아서 돌아요. ① 분기가 끝났는데 시트가 없으면 <b>새 분기 시트</b>(예: 미국주식_26년말)를 지난 시트 양식 그대로 만들고, ✏️ 기록 입력에 넣은 <b>매수·매도</b>로 주식수·평단·매도 칸을 채웁니다. ② 모든 시트의 종가·배당·환율·Q~Z 수식을 맞춥니다. 바뀐 게 있을 때만 저장하고, 엑셀이 열려 있으면 건너뛰었다가 다음에 켤 때 다시 해요.</div><div id="autoOut"></div></div>
 <div class="card" id="fixCard">
-  <h3>엑셀 분기말 보정</h3>
-  <div class="cap">미국포트폴리오 엑셀의 '미국주식_…' 시트마다 그 분기말(연말) 기준으로 바로잡습니다: 종가(K열) · 1회 배당과 지급주기 · 분기말 환율(서울외국환중개) · 원화환산의 고정 환율(1400/1350) · Q~Z 분산종목 수식(다른 종목 행을 가리키던 평가이익 등). 차트·서식·다른 시트는 그대로 두고, 같은 비밀번호로 다시 잠가 <b>data 폴더의 원본 자리에 저장</b>합니다. 고치기 전 원본은 output\백업 폴더에 그대로 남습니다.</div>
+  <h3>엑셀 분기말 보정 (직접 실행)</h3>
+  <div class="cap">미국포트폴리오 엑셀의 시트를 그 시점 기준으로 바로잡습니다. <b>미국주식_…</b>: 종가(K열) · 1회 배당과 지급주기 · 분기말 환율(서울외국환중개) · 원화환산의 고정 환율(1400/1350) · Q~Z 분산종목(수량 확인, 같은 종목 행 맞춤, 빠진 종목 줄 추가). <b>배당시트(연도)</b>: 매달 월말 환율. <b>전체주식현황_연말</b>: 'NN년 종가'를 그해 마지막 거래일 종가로. 차트·서식·다른 시트는 그대로 두고, 같은 비밀번호로 다시 잠가 <b>data 폴더의 원본 자리에 저장</b>합니다. 고치기 전 원본은 output\백업 폴더에 그대로 남습니다.</div>
   <div style="display:flex;gap:8px;flex-wrap:wrap"><button class="btn" id="fixPreview">① 무엇이 바뀌는지 보기</button><button class="btn pri" id="fixApply">② 엑셀에 반영</button></div>
   <div id="fixOut" style="margin-top:12px"></div>
 </div>
@@ -599,6 +614,8 @@ function render(){
   hbars('#c-contrib', top.map(p=>({name:p.name, v:p.P, tip:row('전년말 평가',won(p.V0))+row('현재/연말 평가',won(p.V1))+row('순매수',won(p.net))+row('실현손익',won(p.R))+row('수익률',spct(p.ret))})));
 
   renderStocks(H, S);
+  try{ renderDQ(); }catch(e){ console.error(e); }
+  try{ renderAuto(); }catch(e){ console.error(e); }
 
   /* ③ 증권사별 */
   const brokers = {};
@@ -787,7 +804,7 @@ function renderTx(H){
   $('#tickers').innerHTML=[...new Map(H.filter(h=>h.ticker).map(h=>[h.ticker,h.name])).entries()].map(([t,n])=>`<option value="${esc(t)}">${esc(n)}</option>`).join('');
   $('#t-loan').innerHTML=D.loans.map(l=>`<option>${esc(l.name)}</option>`).join('');
   $('#t-tx').innerHTML = T.length? `<tr><th>날짜</th><th style="text-align:left">종류</th><th style="text-align:left">내용</th><th>금액</th><th>메모</th><th></th></tr>`+
-    [...T].reverse().map(t=>{ const [d,a]=txDesc(t); return `<tr><td>${t.date}</td><td style="text-align:left">${TX_LABEL[t.type]||t.type}</td><td style="text-align:left">${d}</td><td>${a}</td><td style="text-align:left">${esc(t.memo||'')}</td><td><button class="btn sm" data-txdel="${t.id}">삭제</button></td></tr>`; }).join('')
+    [...T].reverse().map(t=>{ const [d,a]=txDesc(t); return `<tr><td>${t.date}</td><td style="text-align:left">${TX_LABEL[t.type]||t.type}</td><td style="text-align:left">${d}</td><td>${a}</td><td style="text-align:left">${esc(t.memo||'')}${t.excelSheet?` <span class="badge ok" style="display:inline" title="이 매매는 엑셀 '${esc(t.excelSheet)}' 시트에 들어갔어요">엑셀 반영: ${esc(t.excelSheet.replace('미국주식_',''))}</span>`:''}</td><td><button class="btn sm" data-txdel="${t.id}">삭제</button></td></tr>`; }).join('')
     : `<tr><td class="sub">아직 입력한 기록이 없어요. 위에서 종류를 고르고 입력 후 [저장]을 누르세요.</td></tr>`;
   if((D.txNotes||[]).length) $('#t-tx').insertAdjacentHTML('beforeend', D.txNotes.map(n=>`<tr class="flag"><td colspan="6" style="text-align:left">⚠ ${esc(n)}</td></tr>`).join(''));
   $('#t-tx').querySelectorAll('[data-txdel]').forEach(b=>b.onclick=()=>{
@@ -856,12 +873,102 @@ document.querySelectorAll('#tabs button').forEach(b=>b.onclick=()=>showTab(b.dat
 document.addEventListener('click',e=>{ const a=e.target.closest('[data-go]'); if(a){ e.preventDefault(); showTab(a.dataset.go); } });
 (function(){ let t=(location.hash||'').slice(1); if(!t){ try{ t=localStorage.getItem('asset-dash-tab')||''; }catch(e){} } showTab(t||'home'); })();
 
+/* ---------- 배당 빠른 입력 ---------- */
+const dqState = {};
+function dqRows(){
+  const mv=$('#dqMonth').value; const mo=+mv.slice(5,7);
+  const H = holdings().filter(h=>(h.lastDps||h.ttmDps)>0);
+  const done = (D.tx||[]).filter(t=>t.type==='div' && (t.date||'').slice(0,7)===mv);
+  return H.map(h=>{
+    const k=mv+'|'+h.key, st=dqState[k]||(dqState[k]={});
+    const tax=h.market==='US'?D.tax.us:D.tax.kr, dps=st.dps??(h.lastDps||(h.divCount? h.ttmDps/h.divCount : 0));
+    const qty=st.qty??h.qty, auto=+(qty*dps*(1-tax)).toFixed(h.market==='US'?2:0);
+    const expect=(h.exMonths||[]).length>=10 || (h.exMonths||[]).includes(mo);
+    const already=done.some(t=>(t.ticker||'')===(h.ticker||'') && (t.broker||'')===(h.broker||''));
+    return {h,k,st,dps,qty,amt:st.amt??auto,expect,already,cur:h.market==='US'?'USD':'KRW',
+            on: st.on ?? (expect && !already)};
+  }).filter(r=>$('#dqAll').checked || r.expect || r.st.on || r.already)
+    .sort((a,b)=>(b.expect-a.expect)||a.h.name.localeCompare(b.h.name));
+}
+function renderDQ(){
+  if(!$('#dqMonth').value){ $('#dqMonth').value=D.today.slice(0,7); } $('#dqMonth').max=D.today.slice(0,7);
+  const R=dqRows();
+  const f=(r)=>r.cur==='USD'?usd(r.amt):won(r.amt);
+  $('#dqTbl').innerHTML=`<tr><th>받음</th><th style="text-align:left">종목</th><th>계좌</th><th>주식수</th><th>1주 배당</th><th>세후 금액</th><th></th></tr>`+
+    (R.length? R.map(r=>`<tr data-k="${esc(r.k)}"><td><input type="checkbox" class="dq-on" ${r.on?'checked':''}></td><td style="text-align:left">${esc(r.h.name)} <span class="sub">${esc(r.h.ticker||'')}</span>${r.expect?'<span class="tag">이번 달</span>':''}${r.already?'<span class="tag w">입력됨</span>':''}</td><td>${esc(r.h.broker||'')}</td>
+      <td><input class="dq-qty" type="number" step="any" value="${+(+r.qty).toFixed(6)}"></td><td><input class="dq-dps" type="number" step="any" value="${+(+r.dps).toFixed(4)}"></td>
+      <td><input class="dq-amt" type="number" step="any" value="${r.amt}"> <span class="sub">${r.cur==='USD'?'$':'원'}</span></td><td class="sub">${f(r)}</td></tr>`).join('')
+     : `<tr><td colspan="7" class="sub">이 달에 배당 예정인 종목이 없어요. '배당 안 나오는 달 종목도 보기'를 켜면 전체가 나와요.</td></tr>`);
+  const on=R.filter(r=>r.on); const usdS=sum(on.filter(r=>r.cur==='USD').map(r=>+r.amt)), krS=sum(on.filter(r=>r.cur!=='USD').map(r=>+r.amt));
+  $('#dqSum').textContent = on.length? `체크 ${on.length}건 · ${usdS?usd(usdS):''}${usdS&&krS?' + ':''}${krS?won(krS):''}` : '';
+  $('#dqTbl').querySelectorAll('tr[data-k]').forEach(tr=>{ const st=dqState[tr.dataset.k];
+    tr.querySelector('.dq-on').onchange=e=>{ st.on=e.target.checked; renderDQ(); };
+    tr.querySelector('.dq-qty').onchange=e=>{ st.qty=+e.target.value; delete st.amt; st.on=true; renderDQ(); };
+    tr.querySelector('.dq-dps').onchange=e=>{ st.dps=+e.target.value; delete st.amt; st.on=true; renderDQ(); };
+    tr.querySelector('.dq-amt').onchange=e=>{ st.amt=+e.target.value; st.on=true; renderDQ(); };
+  });
+}
+$('#dqMonth').onchange=renderDQ; $('#dqAll').onchange=renderDQ;
+$('#dqSave').onclick=async()=>{
+  if(STATIC){ toast('배당 저장은 실행기로 연 대시보드에서만 돼요.'); return; }
+  const mv=$('#dqMonth').value, last=new Date(+mv.slice(0,4), +mv.slice(5,7), 0), today=new Date(D.today);
+  const day=(last<today? last : today); const date=`${day.getFullYear()}-${String(day.getMonth()+1).padStart(2,'0')}-${String(day.getDate()).padStart(2,'0')}`;
+  if(mv>D.today.slice(0,7)){ toast('아직 오지 않은 달이에요.'); return; }
+  const R=dqRows().filter(r=>r.on && +r.amt>0);
+  if(!R.length){ toast('체크한 배당이 없어요.'); return; }
+  const b=$('#dqSave'); b.disabled=true; $('#dqOut').textContent='저장 중…';
+  try{
+    const res=await (await fetch('/api/dividends',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({excel:$('#dqExcel').checked,
+      entries:R.map(r=>({date, ticker:r.h.ticker, name:r.h.name, broker:r.h.broker, amount:+r.amt, currency:r.cur, qty:+r.qty, dps:+r.dps, cost:r.h.cost}))})})).json();
+    if(QUIT) return;
+    if(!res.ok){ $('#dqOut').innerHTML=`<span class="badge bad">실패</span> ${esc(res.error)}`; return; }
+    R.forEach(r=>{ delete dqState[r.k]; });
+    D=res.data; render();
+    const rs=(res.result||{}).results||[];
+    $('#dqOut').innerHTML = `<span class="badge ok">저장됨</span> ${R.length}건을 대시보드에 저장했어요.` +
+      (res.error? `<br><span class="badge warn">엑셀</span> ${esc(res.error)}` : '') +
+      (res.result? (res.result.saved? ` 엑셀 배당시트에도 기록했어요(원본 백업: output\\백업).` : '') + rs.map(x=>`<br>${x.ok?'✔':'⚠'} ${esc((x.name||'')+' ')}${esc(x.msg)}`).join('') : '');
+    toast('배당을 저장했어요.');
+  }catch(e){ $('#dqOut').textContent='대시보드 프로그램과 연결이 끊겼어요. 실행기를 다시 켜주세요.'; }
+  finally{ b.disabled=false; }
+};
+
+/* ---------- 자동 업데이트 ---------- */
+let autoTimer=null;
+function renderAuto(){
+  const a=D.autoUpdate, home=$('#autoHome'), out=$('#autoOut');
+  if(!out) return;
+  if(STATIC){ home.classList.add('hide'); out.innerHTML='<p class="sub">이 화면은 저장된 스냅샷이에요. 실행기로 켜면 자동 업데이트가 돌아요.</p>'; return; }
+  if(!a){ home.classList.add('hide'); out.innerHTML='<p class="sub">잠시 후 시작해요…</p>'; }
+  let line='', badge='';
+  const made=(a&&a.created)||[];
+  if(a&&a.status==='off'){ home.classList.add('hide'); out.innerHTML='<p class="sub">인터넷 없이 켜서 이번엔 자동 업데이트를 하지 않았어요.</p>'; return; }
+  if(a){
+  if(a.status==='running'){ badge='<span class="badge info">진행 중</span>'; line='엑셀 자동 업데이트 중이에요(분기말 종가·배당·환율 확인). 끝나면 화면이 저절로 바뀌어요.'; }
+  else if(a.status==='saved'){ badge='<span class="badge ok">엑셀 업데이트됨</span>'; line=(made.length?`새 시트 <b>${made.map(c=>esc(c.sheet)).join(', ')}</b>를 만들고 `:'')+`${a.total}곳을 고쳐 저장했어요 (${a.at}). 원본은 output\\백업에 있어요.`; }
+  else if(a.status==='nochange'){ badge='<span class="badge ok">최신</span>'; line=`엑셀이 이미 최신이에요 (${a.at} 확인).`; }
+  else { badge=`<span class="badge ${a.status==='skipped'?'warn':'bad'}">${a.status==='skipped'?'건너뜀':'실패'}</span>`; line=esc(a.error||''); }
+  home.innerHTML=`<div style="display:flex;gap:8px;align-items:flex-start">${badge}<div>${line} <a class="more" data-go="check" style="display:inline">자세히 →</a></div></div>`;
+  home.classList.toggle('hide', a.status==='nochange');
+  const det=(a.sheets||[]).map(s=>`<details><summary><b>${esc(s.sheet)}</b> <span class="sub">${s.n}곳</span></summary><div class="tbl"><table>${s.changes.map(c=>`<tr><td>${c.cell}</td><td>${esc(c.why)}</td></tr>`).join('')}</table></div></details>`).join('');
+  const mk=made.map(c=>`<p><span class="badge ok">새 시트</span> <b>${esc(c.sheet)}</b> — 매수·매도 ${c.trades}건 반영${c.notes.length?'<br>'+c.notes.map(n=>'<span class="sub">· '+esc(n)+'</span>').join('<br>'):''}</p>`).join('');
+  out.innerHTML=`<p>${badge} ${line}</p>${mk}${det}`;
+  }
+  if((!a||a.status==='running') && !autoTimer){
+    autoTimer=setInterval(async()=>{
+      if(QUIT){ clearInterval(autoTimer); return; }
+      try{ const nd=await (await fetch('/api/data')).json(); if(nd && nd.autoUpdate && nd.autoUpdate.status!=='running'){ clearInterval(autoTimer); autoTimer=null; D=nd; render(); if(nd.autoUpdate.status==='saved') toast('엑셀을 자동으로 업데이트했어요.'); } }catch(e){}
+    },8000);
+  }
+}
+
 /* ---------- 엑셀 분기말 보정 ---------- */
 function renderFix(res){
   const S=res.sheets.filter(s=>s.changes.length||s.notes.length);
   const head = res.saved ? `<p><span class="badge ok">반영됨</span> <b>${esc(res.file)}</b>에 ${res.total}곳을 고쳐 저장했어요. 원본 백업: <code>${esc(res.backup)}</code><br>엑셀을 열면 전체가 다시 계산됩니다(닫을 때 '저장'을 누르면 계산값까지 저장돼요).</p>`
     : `<p><span class="badge info">미리보기</span> <b>${esc(res.file)}</b>에서 ${res.total}곳이 바뀝니다. 아직 저장하지 않았어요.</p>`;
-  const sheets = S.map(s=>{
+  const made = (res.created||[]).map(c=>`<p><span class="badge ok">새 시트</span> <b>${esc(c.sheet)}</b> — ${esc(c.source)} 양식 복사, 입력한 매수·매도 ${c.trades}건 반영${c.notes.length?'<br>'+c.notes.map(n=>'<span class="sub">· '+esc(n)+'</span>').join('<br>'):''}</p>`).join('');
+  const sheets = made + S.map(s=>{
     const kinds={}; s.changes.forEach(c=>{ const k=/종가/.test(c.why)?'종가':/배당|지급주기/.test(c.why)?'배당':/원화환산/.test(c.why)?'원화환산':/환율/.test(c.why)?'환율':'수식'; kinds[k]=(kinds[k]||0)+1; });
     const sumTxt=Object.entries(kinds).map(([k,v])=>`${k} ${v}`).join(' · ')||'변경 없음';
     return `<details><summary><b>${esc(s.sheet)}</b> <span class="sub">${s.date} · 환율 ${s.fx??'-'} · ${sumTxt}</span></summary><div class="tbl"><table><tr><th>칸</th><th>내용</th></tr>${s.changes.map(c=>`<tr><td>${c.cell}</td><td>${esc(c.why)}</td></tr>`).join('')}${s.notes.map(n=>`<tr><td>참고</td><td>${esc(n)}</td></tr>`).join('')}</table></div></details>`;}).join('');
