@@ -803,8 +803,13 @@ def build(paths, offline=False, mkt=None):
         items = s["holdings"] + reconcile_spread(s, tmap)
         rows = value_rows(mkt, items, s["date"], "US")
         fx, fx_d = mkt.fx(s["date"])
+        per = {}
+        for r in rows:                              # 종목별(계좌 합산) 분기말 평가 — 종목 그래프용
+            k = r.get("ticker") or norm(r["name"])
+            x = per.setdefault(k, dict(key=k, name=r["name"], ticker=r.get("ticker"), qty=0.0, cost=0.0, value=0.0))
+            x["qty"] += r["qty"]; x["cost"] += r["cost"]; x["value"] += r["value"]
         us_hist.append(dict(sheet=s["sheet"], date=s["date"], cost=sum(r["cost"] for r in rows),
-                            value=sum(r["value"] for r in rows),
+                            value=sum(r["value"] for r in rows), stocks=list(per.values()),
                             unpriced=sum(r["cost"] for r in rows if r["src"] == "원금"),
                             fx=fx, fxDate=fx_d, realized=s["realized"]))
 

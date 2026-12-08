@@ -4,7 +4,7 @@
   - 배당(L)·빈도  : 기준일 직전 실제 지급 주당배당과 지급 주기(월/분기/반기/연), M·O 수식 참조 오류 수정
   - 분기말 환율   : 서울외국환중개 매매기준율(기준일, 휴일이면 직전 영업일)
   - J·W·Z 원화환산: 1400·1350 고정값 → 분기말 환율 칸 참조
-  - Q~Z 분산종목  : 수량·금액 수식이 다른 종목 행을 가리키면 바로잡고,
+  - Q~Z 분산종목  : 수량·금액 수식에 같은 종목의 모든 계좌 행이 들어가게 맞추고(빠진 종목은 줄 추가),
                     평가이익 = (그 종목 종가 − 평단) × 수량, 예상배당·연배당을 실제 배당·주기로
 
 엑셀 파일은 XML 단위로만 고쳐서 차트·서식·다른 시트는 그대로 두고, 같은 비밀번호로 다시 잠근다.
@@ -278,13 +278,17 @@ def plan_sheet(ws, wv, date, mkt, tmap, alias, fx):
 
     # 보유 행
     rows = []
+    brk_c, broker = col.get("증권사"), None
     for r in range(hdr + 1, ws.max_row + 1):
         if any(ws.cell(r, c).value in ("합계", "매도") for c in range(1, 4)):
             break
+        if brk_c and isinstance(ws.cell(r, brk_c).value, str) and ws.cell(r, brk_c).value.strip():
+            broker = ws.cell(r, brk_c).value.strip()
         nm = ws.cell(r, name_c).value
         q, a = num(wv.cell(r, qty_c).value), num(wv.cell(r, avg_c).value)
         if isinstance(nm, str) and q is not None:
-            rows.append(dict(r=r, name=nm.strip(), ticker=tmap.get(re.sub(r"\s+", " ", nm).strip().upper()), q=q, a=a or 0))
+            rows.append(dict(r=r, name=nm.strip(), ticker=tmap.get(re.sub(r"\s+", " ", nm).strip().upper()), q=q, a=a or 0,
+                             broker=broker or "?"))
     price_of, div_of = {}, {}
     for h in rows:
         r, t = h["r"], h["ticker"]
@@ -347,12 +351,16 @@ def plan_sheet(ws, wv, date, mkt, tmap, alias, fx):
         for h in rows:
             if h["ticker"]:
                 by_ticker.setdefault(h["ticker"], []).append(h)
+        cv = sp + 5
+        seen, last_sp = set(), None
         for r in range(hdr + 1, ws.max_row + 1):
             nm = ws.cell(r, sp).value
             if not isinstance(nm, str) or not nm.strip():
                 continue
             key = re.sub(r"\s+", " ", nm).strip().upper()
             t = tmap.get(key) or alias.get(nm.strip()) or alias.get(key) or key
+            seen.add(t)
+            last_sp = r
             mine = by_ticker.get(t, [])
             if not mine:
                 notes.append(f"분산종목 '{nm}': 보유 목록에서 같은 종목을 찾지 못함")
@@ -376,6 +384,18 @@ def plan_sheet(ws, wv, date, mkt, tmap, alias, fx):
 
             qty = fix_sum(cq, "E", lambda h: h["q"])
             cost = fix_sum(cs, "G", lambda h: h["q"] * h["a"])
+            # 수량 확인 내역 + 비고(계좌) 보완
+            listed = sum(h["q"] for h in mine)
+            parts = " + ".join(f"{h['broker']} {h['q']:g}" for h in mine)
+            extra = (qty or 0) - listed
+            notes.append(f"분산 '{nm}' 수량 확인: {qty:g}주 = {parts}" + (f" + 목록 밖 계좌 {extra:g}" if abs(extra) > 1e-6 else "")
+                         if qty is not None else f"분산 '{nm}': 수량을 읽지 못함")
+            if has(cv):
+                v = str(ws.cell(r, cv).value or "")
+                have = {x.strip() for x in re.split(r"[,.\s]+", v) if x.strip()}
+                miss = [b for b in dict.fromkeys(h["broker"] for h in mine) if b not in have and b != "?"]
+                if miss:
+                    notes.append(f"분산 '{nm}': 보유 목록상 계좌 {', '.join(miss)} 가 비고({v.strip() or '빈칸'})에 없음 — 확인 필요")
             avg = cost / qty if qty and cost is not None else None
             p = price_of.get(t)
             prow = min(mine_rows)
@@ -401,6 +421,60 @@ def plan_sheet(ws, wv, date, mkt, tmap, alias, fx):
                     want_z = f"={L(cy)}{r}*{fx_abs}"
                     if str(ws.cell(r, cz).value).replace(" ", "") != want_z:
                         add(f"{L(cz)}{r}", "fml", want_z, d * qty * fq * fx, why=f"분산 '{nm}' 연배당(원) → 분기말 환율")
+
+        # 두 줄 이상(여러 계좌)으로 나눠 가진 종목인데 분산종목 표에 없으면 새 줄로 추가
+        missing = [t for t, hs in by_ticker.items() if len(hs) > 1 and t not in seen]
+        if missing and last_sp:
+            first_sp = next(r for r in range(hdr + 1, last_sp + 1) if isinstance(ws.cell(r, sp).value, str) and ws.cell(r, sp).value.strip())
+            sum_row = next((r for r in range(last_sp + 1, last_sp + 4)
+                            if any(isinstance(ws.cell(r, c).value, str) and "SUM(" in ws.cell(r, c).value.upper() for c in range(cq, cz + 1))), None)
+            new_last = last_sp + len(missing)
+            span = range(sp, cz + 1)
+            if sum_row is not None:
+                new_sum = max(sum_row, new_last + 1)
+                blocked = any(ws.cell(rr, c).value not in (None, "") for rr in range(sum_row + 1, new_sum + 1) for c in span)
+            else:
+                new_sum = None
+                blocked = False
+            blocked = blocked or any(ws.cell(rr, c).value not in (None, "") for rr in range(last_sp + 1, new_last + 1)
+                                     for c in span if rr != sum_row)
+            if blocked:
+                notes.append("분산종목 표에 없는 여러 계좌 종목: " + ", ".join(by_ticker[t][0]["name"] for t in missing)
+                             + " — 표 아래 칸이 차 있어 자동 추가하지 못함(직접 추가 필요)")
+            else:
+                if sum_row is not None:
+                    for c in span:
+                        f = ws.cell(sum_row, c).value
+                        if isinstance(f, str) and "SUM(" in f.upper():
+                            nf = re.sub(r"SUM\(([A-Z]+)\d+:([A-Z]+)\d+\)", lambda m: f"SUM({m.group(1)}{first_sp}:{m.group(2)}{new_last})", f, flags=re.I)
+                            if new_sum != sum_row:
+                                add(f"{L(c)}{new_sum}", "fml", nf, why=f"분산종목 합계 줄을 {new_sum}행으로 내리고 범위 확장")
+                                if sum_row > new_last:
+                                    add(f"{L(c)}{sum_row}", "clear", None)
+                            elif nf != f:
+                                add(f"{L(c)}{sum_row}", "fml", nf, why="분산종목 합계 범위 확장")
+                for i, t in enumerate(missing):
+                    r = last_sp + 1 + i
+                    hs = by_ticker[t]
+                    q = sum(h["q"] for h in hs); cost = sum(h["q"] * h["a"] for h in hs)
+                    p = price_of.get(t); dps, fq = div_of.get(t, (None, 0))
+                    nm = hs[0]["name"]
+                    add(f"{L(sp)}{r}", "text", nm, why=f"분산종목에 '{nm}' 추가 ({' + '.join(h['broker'] + ' ' + format(h['q'], 'g') for h in hs)})")
+                    add(f"{L(cq)}{r}", "fml", "=" + "+".join(f"E{h['r']}" for h in hs), q)
+                    add(f"{L(cs)}{r}", "fml", "=" + "+".join(f"G{h['r']}" for h in hs), cost)
+                    add(f"{L(ct)}{r}", "fml", f"={L(cs)}{r}/{L(cq)}{r}", cost / q if q else 0)
+                    if p is not None and has(cu):
+                        add(f"{L(cu)}{r}", "fml", f"=({L(price_c)}{hs[0]['r']}-{L(ct)}{r})*{L(cq)}{r}", (p - cost / q) * q if q else 0)
+                    if has(cv):
+                        add(f"{L(cv)}{r}", "text", ", ".join(dict.fromkeys(h["broker"] for h in hs)))
+                    if fx_abs and has(cw):
+                        add(f"{L(cw)}{r}", "fml", f"={L(ct)}{r}*{L(cq)}{r}*{fx_abs}", cost * fx)
+                    if dps and fq and has(cx) and has(cy):
+                        d = r2(dps, 4)
+                        add(f"{L(cx)}{r}", "num", d)
+                        add(f"{L(cy)}{r}", "fml", f"={L(cx)}{r}*{L(cq)}{r}*{fq}", d * q * fq)
+                        if fx_abs and has(cz):
+                            add(f"{L(cz)}{r}", "fml", f"={L(cy)}{r}*{fx_abs}", d * q * fq * fx)
     return changes, notes
 
 
@@ -424,7 +498,7 @@ def fix_portfolio(path, mkt, tmap, alias, decrypt, sheet_date, out_dir, save=Tru
         fx, _ = mkt.fx(date)
         log(f"  {ws.title} ({date}) 확인 중…")
         changes, notes = plan_sheet(ws, wbv[ws.title], date, mkt, tmap, alias, fx)
-        report.append(dict(sheet=ws.title, date=date.isoformat(), fx=fx, changes=[dict(cell=c[0], why=c[4]) for c in changes], notes=notes))
+        report.append(dict(sheet=ws.title, date=date.isoformat(), fx=fx, changes=[dict(cell=c[0], why=c[4]) for c in changes if c[4]], notes=notes))
         if not changes:
             continue
         sx = SheetXML(z.read(paths[ws.title]), ws)
@@ -433,6 +507,8 @@ def fix_portfolio(path, mkt, tmap, alias, decrypt, sheet_date, out_dir, save=Tru
                 sx.set_number(ref, val)
             elif kind == "fml":
                 sx.set_formula(ref, val, cached)
+            elif kind == "clear":
+                sx.clear(ref)
             else:
                 sx.set_text(ref, val)
         replaced[paths[ws.title]] = sx.tobytes()

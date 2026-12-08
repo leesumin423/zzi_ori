@@ -199,12 +199,23 @@ a.more:hover{text-decoration:underline}
 </section>
 <section class="tab" data-tab="perf">
 <h2>종목별 연말 평가 수익분석</h2>
+<div class="card" style="margin-bottom:12px"><h3>종목별 수익 — 지금 팔면 얼마 남나</h3>
+  <div class="cap" id="stkCap"></div>
+  <div class="kpis" id="stkKpi" style="margin-bottom:10px"></div>
+  <div id="c-stk"></div>
+</div>
+<div class="card" style="margin-bottom:12px"><h3>종목 하나씩 보기 — 분기말 평가액과 투자원금</h3>
+  <div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap;margin-bottom:6px"><select id="stkSel" style="font:inherit;font-size:13px;padding:4px 6px;border:1px solid var(--ring);border-radius:6px;background:var(--surface);color:var(--ink);max-width:100%"></select><span class="sub" id="stkSelInfo"></span></div>
+  <div class="legend"><span><i style="background:var(--s1)"></i>평가액</span><span><i style="background:var(--muted)"></i>투자원금</span></div>
+  <div id="c-stkLine"></div>
+  <div class="cap">위 막대를 누르거나 목록에서 고르면 바뀝니다. 미국 종목은 각 분기말 종가·환율, 국내 종목은 연말 기준이며 마지막 점은 현재 시세입니다.</div>
+</div>
 <div class="sub">종목별 연간 수익 = 연말 평가액 − 전년말 평가액 − 그 해 순매수 + 매도 실현손익 (원화, 환율 효과 포함). 수익률은 순매수 시점을 고려한 근사치(수정 디츠)입니다.</div>
 <div class="grid2">
   <div class="card"><h3>올해 수익 기여 상위·하위 종목</h3><div class="cap" id="contribCap"></div><div id="c-contrib"></div></div>
   <div class="card"><h3>종목별 연말 평가 · 연간 수익</h3>
     <div class="seg" id="perfSeg" style="margin-bottom:8px"></div>
-    <div class="tbl" style="max-height:460px"><table id="t-perf"></table></div></div>
+    <div class="tbl" style="max-height:460px"><table id="t-perfTbl"></table></div></div>
 </div>
 
 </section>
@@ -390,19 +401,20 @@ function bars(id, labels, series, o={}){
 }
 
 function hbars(id, items, o={}){
-  const rowH=o.rowH||24, f=frame(id,560,items.length*rowH+26,{t:4,r:64,b:20,l:o.l||150});
+  const rowH=o.rowH||24, f=frame(id,o.W||560,items.length*rowH+26,{t:4,r:o.r||64,b:20,l:o.l||150});
   const mx=niceMax(Math.max(1,...items.map(d=>Math.abs(d.v)))), xs=v=>f.m.l+(v+mx)/(2*mx)*f.iw;
   [-mx,-mx/2,0,mx/2,mx].forEach(v=>{ el('line',{x1:xs(v),x2:xs(v),y1:f.m.t,y2:f.H-f.m.b,stroke:v===0?css('--axis'):css('--grid')},f.svg); txt(f.svg,xs(v),f.H-4,(o.fmt||man)(v),{'text-anchor':'middle'}); });
   items.forEach((d,i)=>{
     const y=f.m.t+i*rowH+4, h=rowH-8;
     el('path',{d:hbarPath(xs(0),xs(d.v),y,h),fill:d.color||(d.v>=0?css('--pos'):css('--neg'))},f.svg);
     txt(f.svg,f.m.l-8,y+h/2+4,d.name.length>17?d.name.slice(0,16)+'…':d.name,{'text-anchor':'end',class:'lbl'});
-    const lab=(o.fmt||man)(d.v), roomL = xs(d.v)-f.m.l > lab.length*6.5+8;
+    const lab=d.label||(o.fmt||man)(d.v), roomL = xs(d.v)-f.m.l > lab.length*6.5+8;
     if(d.v>=0) txt(f.svg,xs(d.v)+5,y+h/2+4,lab,{'text-anchor':'start'});
     else if(roomL) txt(f.svg,xs(d.v)-5,y+h/2+4,lab,{'text-anchor':'end'});
     else txt(f.svg,xs(0)+5,y+h/2+4,lab,{'text-anchor':'start'});
     const hit=el('rect',{x:0,y:y-4,width:f.W,height:rowH,fill:'transparent'},f.svg);
     hover(hit,()=>`<b>${esc(d.name)}</b>`+(d.tip||row('금액',won(d.v))));
+    if(o.onClick){ hit.style.cursor='pointer'; hit.addEventListener('click',()=>o.onClick(d)); }
   });
 }
 
@@ -427,7 +439,7 @@ function stackCols(id, labels, stacks, o={}){
 }
 
 function lines(id, labels, series, o={}){
-  const f=frame(id,560,o.h||220,{t:18,r:16,b:28,l:56});
+  const f=frame(id,o.W||560,o.h||220,{t:18,r:16,b:28,l:56});
   const max=niceMax(Math.max(...series.flatMap(s=>s.data.filter(v=>v!=null)))*1.05);
   yAxis(f,0,max,man);
   const step=f.iw/Math.max(1,labels.length-1), xs=labels.map((_,i)=>f.m.l+step*i), ys=v=>f.m.t+f.ih-v/max*f.ih;
@@ -445,6 +457,44 @@ function lines(id, labels, series, o={}){
     showTip(e,`<b>${labels[i]}</b>`+series.map(s=>row(s.name,won(s.data[i]))).join('')+(o.extra?o.extra(i):'')); });
   ov.addEventListener('mouseleave',()=>{cross.setAttribute('opacity',0);hideTip();});
   labels.forEach((l,i)=>{ if(o.every && i%o.every && i!==labels.length-1) return; txt(f.svg,xs[i],f.H-f.m.b+16,l,{'text-anchor':'middle'}); });
+}
+
+/* ---------- 종목별 수익 그래프 ---------- */
+let stkPick = null;
+function renderStocks(H, S){
+  const fx = fxNow(), G = {};
+  H.forEach(h=>{ const k=h.market+'|'+(h.ticker||h.name); const g=G[k]||(G[k]={key:k,name:h.name,ticker:h.ticker,market:h.market,qty:0,cost:0,value:0,costKRW:0,valueKRW:0,div:0,brokers:new Set(),src:h.priceSrc});
+    g.qty+=h.qty; g.cost+=h.cost; g.value+=h.value; g.costKRW+=h.costKRW; g.valueKRW+=h.valueKRW; g.div+=h.fwdDivNet||0; g.brokers.add(h.broker); });
+  const L = Object.values(G).map(g=>({...g, P:g.valueKRW-g.costKRW, r:g.costKRW?g.valueKRW/g.costKRW-1:null})).sort((a,b)=>b.P-a.P);
+  const gain=sum(L.filter(g=>g.P>0).map(g=>g.P)), loss=sum(L.filter(g=>g.P<0).map(g=>g.P)), tc=sum(L.map(g=>g.costKRW)), tv=sum(L.map(g=>g.valueKRW));
+  $('#stkKpi').innerHTML = [
+    ['총 평가손익', sman(tv-tc)+'원', spct(tc?tv/tc-1:null)+' · 원금 '+man(tc)+'원', cls(tv-tc)],
+    ['수익 종목', L.filter(g=>g.P>0).length+'개', '합계 '+sman(gain)+'원', 'up'],
+    ['손실 종목', L.filter(g=>g.P<0).length+'개', '합계 '+sman(loss)+'원', 'down'],
+    ['예상 연배당(세후)', man(sum(L.map(g=>g.div)))+'원', '지금 수량·최근 1년 배당 기준', '']
+  ].map(([l,v,d,c])=>`<div class="kpi"><div class="l">${l}</div><div class="v ${c}">${v}</div><div class="d">${d}</div></div>`).join('');
+  $('#stkCap').textContent = `현재 시세·환율(${Math.round(fx).toLocaleString('ko-KR')}원/$) 기준 평가손익 = 평가액 − 투자원금. 여러 계좌에 나눠 가진 종목은 합쳐서 봅니다. 막대 옆 숫자는 손익(수익률).`;
+  hbars('#c-stk', L.map(g=>({name:g.name, v:g.P, key:g.key, label:`${sman(g.P)} (${spct(g.r)})`,
+    tip: row('수량',(+g.qty.toFixed(4)).toLocaleString('ko-KR')+'주')+row('투자원금',won(g.costKRW))+row('평가액',won(g.valueKRW))+row('수익률',spct(g.r))+row('예상 연배당(세후)',won(g.div))+row('계좌',[...g.brokers].join(', '))+(g.src==='원금'?row('주의','시세 없음 → 원금으로 평가'):'')})),
+    {W:1100, l:190, r:150, rowH:26, onClick:d=>{ stkPick=d.key; drawStock(L,S); $('#c-stkLine').scrollIntoView({behavior:'smooth',block:'center'}); }});
+  if(!stkPick || !L.find(g=>g.key===stkPick)) stkPick = (L.slice().sort((a,b)=>Math.abs(b.P)-Math.abs(a.P))[0]||{}).key;
+  $('#stkSel').innerHTML = L.map(g=>`<option value="${esc(g.key)}">${esc(g.name)} (${sman(g.P)})</option>`).join('');
+  $('#stkSel').onchange = e=>{ stkPick=e.target.value; drawStock(L,S); };
+  drawStock(L,S);
+}
+function drawStock(L,S){
+  const g=L.find(x=>x.key===stkPick); if(!g){ $('#c-stkLine').innerHTML=''; return; }
+  $('#stkSel').value=g.key;
+  const pts=[];
+  if(g.market==='US'){
+    (D.usHistory||[]).forEach(h=>{ const x=(h.stocks||[]).find(s=>(s.ticker||s.key)===(g.ticker||g.key.split('|')[1])||(!g.ticker&&s.name===g.name)); if(x&&h.fx) pts.push({label:h.date.slice(2,7).replace('-','.'), v:x.value*h.fx, c:x.cost*h.fx, q:x.qty}); });
+  } else {
+    S.slice(0,-1).forEach(s=>{ const rs=(s.kr||[]).filter(r=>(r.ticker||r.name)===(g.ticker||g.name)); if(rs.length) pts.push({label:s.date.slice(2,7).replace('-','.'), v:sum(rs.map(r=>r.value)), c:sum(rs.map(r=>r.cost)), q:sum(rs.map(r=>r.qty))}); });
+  }
+  pts.push({label:'현재', v:g.valueKRW, c:g.costKRW, q:g.qty});
+  $('#stkSelInfo').innerHTML = `지금 <b class="${cls(g.P)}">${sman(g.P)}원 (${spct(g.r)})</b> · 원금 ${man(g.costKRW)} → 평가 ${man(g.valueKRW)}`;
+  lines('#c-stkLine', pts.map(p=>p.label), [{name:'평가액',color:css('--s1'),data:pts.map(p=>p.v)},{name:'투자원금',color:css('--muted'),data:pts.map(p=>p.c)}],
+    {W:1100, h:300, every: pts.length>14?2:0, extra:i=>row('손익',won(pts[i].v-pts[i].c))+row('수익률',spct(pts[i].c?pts[i].v/pts[i].c-1:null))+row('수량',(+pts[i].q.toFixed(4)).toLocaleString('ko-KR')+'주')});
 }
 
 /* ---------- 렌더 ---------- */
@@ -541,12 +591,14 @@ function render(){
   const Y = yearsP[perfYear];
   const perf = perfFor(S, agg, Y);
   perf.sort((a,b)=>b.P-a.P);
-  $('#t-perf').innerHTML = `<tr><th>종목</th><th>${S[Y.i-1].label} 평가</th><th>${S[Y.i].label} 평가</th><th>순매수</th><th>실현손익</th><th>수익</th><th>수익률</th></tr>`+
+  $('#t-perfTbl').innerHTML = `<tr><th>종목</th><th>${S[Y.i-1].label} 평가</th><th>${S[Y.i].label} 평가</th><th>순매수</th><th>실현손익</th><th>수익</th><th>수익률</th></tr>`+
     perf.map(p=>`<tr><td>${esc(p.name)}<span class="tag">${p.market==='US'?'미국':'국내'}</span></td><td>${man(p.V0)}</td><td>${man(p.V1)}</td><td>${sman(p.net)}</td><td>${p.R?sman(p.R):'–'}</td><td class="${cls(p.P)}"><b>${sman(p.P)}</b></td><td class="${cls(p.ret)}">${spct(p.ret)}</td></tr>`).join('')+
     `<tr class="grp"><td>합계</td><td>${man(sum(perf.map(p=>p.V0)))}</td><td>${man(sum(perf.map(p=>p.V1)))}</td><td>${sman(sum(perf.map(p=>p.net)))}</td><td>${sman(sum(perf.map(p=>p.R)))}</td><td class="${cls(sum(perf.map(p=>p.P)))}">${sman(sum(perf.map(p=>p.P)))}</td><td></td></tr>`;
   const top = [...perf.slice(0,6), ...perf.slice(-6).filter(p=>!perf.slice(0,6).includes(p))].filter(p=>Math.abs(p.P)>0);
   $('#contribCap').textContent = `${Y.label} · 파랑 = 수익, 빨강 = 손실 (원화, 환율 포함)`;
   hbars('#c-contrib', top.map(p=>({name:p.name, v:p.P, tip:row('전년말 평가',won(p.V0))+row('현재/연말 평가',won(p.V1))+row('순매수',won(p.net))+row('실현손익',won(p.R))+row('수익률',spct(p.ret))})));
+
+  renderStocks(H, S);
 
   /* ③ 증권사별 */
   const brokers = {};
