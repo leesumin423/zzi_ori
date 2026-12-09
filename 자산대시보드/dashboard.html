@@ -143,6 +143,12 @@ a.more:hover{text-decoration:underline}
     <div class="hero-split" id="h-split"></div>
   </div>
   <section class="kpis" id="kpis" style="margin-top:12px"></section>
+  <div class="card" id="pnlCard" style="margin-top:12px"><h3>투자 수익 총 집계</h3>
+    <div class="cap">평가손익 = 지금 갖고 있는 종목을 지금 판다면 생길 손익(아직 확정 아님) · 실현손익 = 실제로 판 종목의 확정 손익 · 배당 = 세후 실수령(기록 기준). 원화 환산.</div>
+    <div class="kpis" id="pnlKpi" style="margin-top:10px"></div>
+    <div class="tbl" style="margin-top:12px"><table id="pnlTbl"></table></div>
+    <div class="sub" id="pnlNote" style="margin-top:6px"></div>
+  </div>
   <div class="grid2" style="margin-top:12px">
     <div class="card"><h3>자산 구성</h3><div class="cap">지금 내 돈이 어디에 있나 (원화 환산)</div><div id="o-mix100"></div><div class="cap" style="margin-top:14px">증권사별</div><div id="o-mixb"></div></div>
     <div class="card"><h3>연말 투자자산 추이</h3>
@@ -483,9 +489,10 @@ function renderStocks(H, S){
   const L = Object.values(G).map(g=>({...g, P:g.valueKRW-g.costKRW, r:g.costKRW?g.valueKRW/g.costKRW-1:null})).sort((a,b)=>b.P-a.P);
   const gain=sum(L.filter(g=>g.P>0).map(g=>g.P)), loss=sum(L.filter(g=>g.P<0).map(g=>g.P)), tc=sum(L.map(g=>g.costKRW)), tv=sum(L.map(g=>g.valueKRW));
   $('#stkKpi').innerHTML = [
-    ['총 평가손익', sman(tv-tc)+'원', spct(tc?tv/tc-1:null)+' · 원금 '+man(tc)+'원', cls(tv-tc)],
+    ['총 평가손익 (미실현)', sman(tv-tc)+'원', spct(tc?tv/tc-1:null)+' · 원금 '+man(tc)+'원', cls(tv-tc)],
     ['수익 종목', L.filter(g=>g.P>0).length+'개', '합계 '+sman(gain)+'원', 'up'],
     ['손실 종목', L.filter(g=>g.P<0).length+'개', '합계 '+sman(loss)+'원', 'down'],
+    ['올해 실현손익', sman(realizedKRW(D.today.slice(0,4)).t)+'원', '판 종목의 확정 손익 (평가손익과 별도)', cls(realizedKRW(D.today.slice(0,4)).t)],
     ['예상 연배당(세후)', man(sum(L.map(g=>g.div)))+'원', '지금 수량·최근 1년 배당 기준', '']
   ].map(([l,v,d,c])=>`<div class="kpi"><div class="l">${l}</div><div class="v ${c}">${v}</div><div class="d">${d}</div></div>`).join('');
   $('#stkCap').textContent = `현재 시세·환율(${Math.round(fx).toLocaleString('ko-KR')}원/$) 기준 평가손익 = 평가액 − 투자원금. 여러 계좌에 나눠 가진 종목은 합쳐서 봅니다. 막대 옆 숫자는 손익(수익률).`;
@@ -566,6 +573,7 @@ function render(){
     {l:'세전 연봉 (환산)', v:man(annual)+'원', d:`월 ${won(pay.total)}`},
     {l:'환율 (USD)', v:Math.round(fxNow()*10)/10+'원', d: LIVE.fx? `실시간 ${LIVE.fx.src} · 매매기준율 ${D.fxToday}` : `서울외국환중개 매매기준율 ${D.fxTodayDate}`},
   ];
+  renderPnL(H);
   $('#kpis').innerHTML = k.map(x=>`<div class="card kpi"><div class="l">${x.l}</div><div class="v">${x.v}</div><div class="d">${x.d}</div></div>`).join('');
 
   /* ① 연말 스냅샷 */
@@ -689,6 +697,39 @@ function render(){
   · 미국 현재 보유는 최신 분기 시트 기준이며, 이후 매매는 '보유 종목' 표에서 수량을 고치거나 추가하면 바로 반영됩니다.<br>
   · 예상 배당: 현재 수량 × 최근 12개월 주당배당금. 세후는 미국 15%·국내 15.4% 원천징수 가정(연금·ISA 계좌는 실제 과세가 이연·감면됨).<br>
   · 엑셀 생성 ${D.generated} · 기준일 ${D.today}${STATIC?' · <b>정적 파일</b>: 실시간 시세·종목 조회는 PC에서 실행기(자산대시보드_실행하기.bat)로 열 때 동작':''}`;
+}
+
+/* ---------- 투자 수익 총 집계 (평가손익 / 실현손익 / 배당) ---------- */
+function yearFx(y){
+  // 그 해 실현손익을 원화로 바꿀 환율: 그 해 연말 스냅샷 환율, 올해(또는 없으면)는 지금 환율
+  const s=snaps().filter(x=>x.date.slice(0,4)===String(y) && x.fx).sort((a,b)=>a.date<b.date?-1:1).pop();
+  return String(y)===D.today.slice(0,4) || !s ? fxNow() : s.fx;
+}
+function realizedKRW(y){ const u=realizedSum(y,'US'), k=realizedSum(y,'KR'); return {u, uK:u*yearFx(y), k, t:u*yearFx(y)+k}; }
+function renderPnL(H){
+  const Y=D.today.slice(0,4), fx=fxNow();
+  const usH=H.filter(h=>h.market==='US'), krH=H.filter(h=>h.market!=='US');
+  const ev = a => sum(a.map(h=>(h.valueKRW||0)-(h.costKRW||0))), cost = a => sum(a.map(h=>h.costKRW||0));
+  const unreal=ev(H), unU=ev(usH), unK=ev(krH), tc=cost(H);
+  const years=[...new Set([...Object.keys(D.dividends||{}), ...Object.keys(D.realized||{})])].filter(y=>/^\d{4}$/.test(y)).sort();
+  const rows=years.map(y=>{ const d=D.dividends[y]||{total:[],us:[],kr:[]}, r=realizedKRW(y);
+    return {y, div:sum(d.total||[]), divU:sum(d.us||[]), divK:sum(d.kr||[]), r}; });
+  const cur=rows.find(x=>x.y===Y)||{div:0,divU:0,divK:0,r:{t:0,uK:0,k:0}};
+  const cumDiv=sum(rows.map(x=>x.div)), cumReal=sum(rows.map(x=>x.r.t));
+  const box=(l,v,d,c='')=>`<div class="kpi"><div class="l">${l}</div><div class="v ${c}">${v}</div><div class="d">${d}</div></div>`;
+  $('#pnlKpi').innerHTML = [
+    box(`${Y}년 배당 수익 (세후)`, man(cur.div)+'원', `미국 ${man(cur.divU)} · 국내 ${man(cur.divK)}`, cls(cur.div)),
+    box(`${Y}년 실현손익`, sman(cur.r.t)+'원', `미국 ${sman(cur.r.uK)} · 국내 ${sman(cur.r.k)} (판 종목)`, cls(cur.r.t)),
+    box(`${Y}년 확정 수익`, sman(cur.div+cur.r.t)+'원', '배당 + 실현손익', cls(cur.div+cur.r.t)),
+    box('평가손익 (보유 중, 미실현)', sman(unreal)+'원', `${spct(tc?unreal/tc:null)} · 미국 ${sman(unU)} · 국내 ${sman(unK)}`, cls(unreal)),
+    box('총 집계', sman(cumDiv+cumReal+unreal)+'원', `누적 배당 ${man(cumDiv)} + 누적 실현 ${sman(cumReal)} + 평가 ${sman(unreal)}`, cls(cumDiv+cumReal+unreal)),
+  ].join('');
+  $('#pnlTbl').innerHTML = `<tr><th>연도</th><th>배당 수익(세후)</th><th>실현손익</th><th>확정 수익 합</th></tr>`+
+    rows.map(x=>`<tr${x.y===Y?' style="font-weight:600"':''}><td>${x.y}년</td><td>${won(x.div)}</td><td class="${cls(x.r.t)}">${won(x.r.t)}${x.r.u?` <span class="sub">(${x.r.u<0?'-':''}$${Math.abs(x.r.u).toLocaleString('en-US',{maximumFractionDigits:0})})</span>`:''}</td><td class="${cls(x.div+x.r.t)}">${won(x.div+x.r.t)}</td></tr>`).join('')+
+    `<tr style="border-top:2px solid var(--ring)"><td><b>누적</b></td><td><b>${won(cumDiv)}</b></td><td class="${cls(cumReal)}"><b>${won(cumReal)}</b></td><td class="${cls(cumDiv+cumReal)}"><b>${won(cumDiv+cumReal)}</b></td></tr>`+
+    `<tr><td><b>+ 평가손익</b></td><td colspan="2" class="sub">지금 보유 종목 (원금 ${man(tc)}원)</td><td class="${cls(unreal)}"><b>${won(unreal)}</b></td></tr>`+
+    `<tr><td><b>= 총 투자 수익</b></td><td colspan="2"></td><td class="${cls(cumDiv+cumReal+unreal)}"><b>${won(cumDiv+cumReal+unreal)}</b></td></tr>`;
+  $('#pnlNote').textContent = `미국 실현손익은 그 해 연말 환율(올해는 지금 환율 ${Math.round(fx).toLocaleString('ko-KR')}원/$)로 환산. 미국 평가손익은 달러 손익을 지금 환율로 환산한 값(환율 효과는 '자산 증식' 탭에서 따로 봐요).`;
 }
 
 function renderHome(o){
