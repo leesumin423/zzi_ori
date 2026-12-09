@@ -623,13 +623,14 @@ def plan_kr_closes(ws, wv, mkt, resolve, today):
     return changes, notes
 
 
-def fix_plan(plain, mkt, tmap, alias, sheet_date, log=print, resolve_kr=None, today=None):
-    """복호화된 엑셀 바이트에서 고칠 곳을 찾는다. 반환: (zip, 바뀐 시트 파트, 시트별 보고, 값 통합문서)"""
+def fix_plan(plain, mkt, tmap, alias, sheet_date, log=print, resolve_kr=None, today=None, txs_all=None, kr_cands=None,
+             held=None):
+    """복호화된 엑셀 바이트에서 고칠 곳을 찾는다. 반환: (zip, 바뀐 시트 파트, 시트별 보고, 값 통합문서, 자동 기록한 배당)"""
     wbf = openpyxl.load_workbook(io.BytesIO(plain))
     wbv = openpyxl.load_workbook(io.BytesIO(plain), data_only=True)
     z = zipfile.ZipFile(io.BytesIO(plain))
     paths = sheet_paths(z)
-    replaced, report = {}, []
+    replaced, report, filled = {}, [], []
     today = today or dt.date.today()
     for ws in wbf.worksheets:
         title = ws.title
@@ -644,8 +645,16 @@ def fix_plan(plain, mkt, tmap, alias, sheet_date, log=print, resolve_kr=None, to
         elif re.fullmatch(r"배당시트\((\d{2})\)", title):
             year = 2000 + int(re.fullmatch(r"배당시트\((\d{2})\)", title).group(1))
             date = dt.date(year, 12, 31)
-            log(f"  {title} 월말 환율 확인 중…")
+            log(f"  {title} 월말 환율·합계 수식·배당 확인 중…")
             changes, notes = plan_div_fx(ws, wbv[title], year, mkt, today)
+            c2, n2 = plan_div_totals(ws, year)
+            pt = f"배당시트({(year - 1) % 100:02d})"
+            prev = (wbf[pt], wbv[pt]) if pt in wbf.sheetnames else None
+            c3, n3, f3 = plan_div_auto(ws, wbv[title], year, mkt, today, tmap, alias or {}, kr_cands, txs_all, prev, held)
+            changes, notes = changes + c2 + c3, notes + n2 + n3
+            for x in f3:
+                x["sheet"] = title
+            filled += f3
         elif re.fullmatch(r"전체주식현황_(\d{2})년\s*말", title) and resolve_kr:
             date = dt.date(2000 + int(re.search(r"(\d{2})", title).group(1)), 12, 31)
             log(f"  {title} 연말 종가 확인 중…")
@@ -658,11 +667,11 @@ def fix_plan(plain, mkt, tmap, alias, sheet_date, log=print, resolve_kr=None, to
         sx = SheetXML(z.read(paths[title]), ws)
         apply_changes(sx, changes)
         replaced[paths[title]] = sx.tobytes()
-    return z, replaced, report, wbv
+    return z, replaced, report, wbv, filled
 
 
 def fix_portfolio(path, mkt, tmap, alias, decrypt, sheet_date, out_dir, save=True, log=print, get_password=None,
-                  resolve_kr=None, txs=None, today=None):
+                  resolve_kr=None, txs=None, today=None, txs_all=None, kr_cands=None, held=None):
     """path 엑셀을 고쳐 같은 자리에 저장(원본은 out_dir/백업). 반환: 보고서 dict
     txs([(번호, 매수·매도 기록)])를 주면 끝난 분기의 시트가 없을 때 새로 만들고 그 기록을 반영한다."""
     raw, plain, enc = decrypt(path)
@@ -670,9 +679,11 @@ def fix_portfolio(path, mkt, tmap, alias, decrypt, sheet_date, out_dir, save=Tru
     created = []
     if txs is not None:
         plain, created = add_quarter_sheets(plain, txs, sheet_date, tmap, alias, today, log)
-    z, replaced, report, wbv = fix_plan(plain, mkt, tmap, alias, sheet_date, log, resolve_kr, today)
+        plain, made = add_year_div_sheet(plain, today, log)
+        created += made
+    z, replaced, report, wbv, filled = fix_plan(plain, mkt, tmap, alias, sheet_date, log, resolve_kr, today, txs_all, kr_cands, held)
     total = sum(len(s["changes"]) for s in report)
-    result = dict(file=os.path.basename(path), total=total, sheets=report, saved=False, created=created,
+    result = dict(file=os.path.basename(path), total=total, sheets=report, saved=False, created=created, divFilled=filled,
                   dividends=dividend_changes(wbv, mkt, tmap, sheet_date, today))
     if not (replaced or created) or not save:
         return result
@@ -976,6 +987,20 @@ def build_quarter_sheet(z, wbf, wbv, paths, src_title, new_title, date, txs, tma
         dict(name=h["name"], ticker=h["ticker"], broker=h["broker"]) for h in added]
 
 
+def add_year_div_sheet(plain, today, log=print):
+    """올해 배당시트(YY)가 없으면 작년 시트 양식을 복사해 만든다(월별 값은 비움)."""
+    wbf = openpyxl.load_workbook(io.BytesIO(plain))
+    title = f"배당시트({today.year % 100:02d})"
+    prev = sorted(n for n in wbf.sheetnames if re.fullmatch(r"배당시트\(\d{2}\)", n))
+    if title in wbf.sheetnames or not prev or prev[-1] > title:
+        return plain, []
+    z = zipfile.ZipFile(io.BytesIO(plain))
+    log(f"  {title} 새로 만드는 중… ({prev[-1]} 양식 복사)")
+    parts, _ = copy_div_sheet(z, wbf, sheet_paths(z), prev[-1], title, today.year)
+    return finalize_package(z, parts), [dict(sheet=title, date=f"{today.year}-01-01", source=prev[-1], used=[], trades=0,
+                                               notes=["월별 칸은 비워 두었고, 달이 끝나면 배당·환율이 자동으로 채워짐"], added=[])]
+
+
 def add_quarter_sheets(plain, txs, sheet_date, tmap, alias, today, log=print):
     """마지막 '미국주식_' 시트 뒤로 끝난 분기가 있으면 시트를 차례로 만든다. 반환: (새 엑셀 바이트, 만든 시트 목록)"""
     created = []
@@ -1086,7 +1111,7 @@ def copy_div_sheet(z, wbf, paths, src_title, new_title, year):
             v = ws.cell(r, c).value
             if isinstance(v, str) and re.search(r"\d{4}\s*년", v):
                 sx.set_text(f"{get_column_letter(c)}{r}", re.sub(r"\d{4}(\s*년)", f"{year}\\1", v, count=1))
-    return add_sheet_part(z, sx, new_title, new_path=new_path), new_path
+    return add_sheet_part(z, sx, new_title, after_title=src_title, new_path=new_path), new_path
 
 
 def add_sheet_part(z, sx, new_title, after_title=None, new_path=None):
@@ -1139,7 +1164,7 @@ def add_sheet_part(z, sx, new_title, after_title=None, new_path=None):
     return parts
 
 
-def write_dividends(path, entries, mkt, tmap, alias, decrypt, out_dir, get_password=None, save=True):
+def write_dividends(path, entries, mkt, tmap, alias, decrypt, out_dir, get_password=None, save=True, auto_cells=None):
     """배당 입력을 배당시트(YY)의 그 달 칸에 기록.
     entries: [{date, ticker, name, broker, amount(세후, 그 통화), qty, cost, dps}]
     같은 칸에 이미 값이 있으면 '=기존+새금액' 으로 이어 붙인다."""
@@ -1188,6 +1213,9 @@ def write_dividends(path, entries, mkt, tmap, alias, decrypt, out_dir, get_passw
         r = b["rows"]["div"]
         f, v = cur(r)
         amt = round(float(e["amount"]), 4)
+        ac = (auto_cells or {}).get(f"{title}!{L}{r}")
+        if ac and num(f) is not None and abs(num(f) - float(ac["amount"])) < 0.005:
+            f = None                                         # 자동으로 채운 추정값이면 직접 입력한 실제 금액으로 바꿈
         if f is None or f == "":
             sx.set_number(f"{L}{r}", amt); nf, nv = amt, amt
         else:
@@ -1216,6 +1244,380 @@ def write_dividends(path, entries, mkt, tmap, alias, decrypt, out_dir, get_passw
     if save and any(x.get("ok") and not x.get("info") for x in results):
         out.update(saved=True, backup=save_package(path, raw, z, parts, enc, get_password, out_dir, tag="배당입력전"))
     return out
+
+
+# ─────────────────────────── 배당시트 자동 관리 ───────────────────────────
+
+HANGUL = re.compile(r"[가-힣]")
+KR_ETF = re.compile(r"^\s*(TIGER|KODEX|ACE|SOL|RISE|PLUS|KBSTAR|ARIRANG|HANARO|KOSEF|TIMEFOLIO|KIWOOM|1Q)\b", re.I)
+
+
+def _norm_label(v):
+    return str(v or "").replace(" ", "").replace("₩", "\\").replace("\n", "")
+
+
+def div_categories(blocks):
+    """블록을 미국($) / 국내상장 해외ETF(원) / 국내주식(원) 으로 나눈다. 첫 한글 이름 블록부터 원화."""
+    cat, won = {}, False
+    for b in blocks:
+        nm = b["name"] or ""
+        if HANGUL.search(nm):
+            won = True
+        cat[b["row"]] = "usd" if not won else ("etf" if KR_ETF.search(nm) else "kr")
+    return cat
+
+
+def plan_div_totals(ws, year):
+    """왼쪽 합계줄(미-$계 … 월 배당 계)과 오른쪽 '종합 배당소득' 표의 수식을 블록 구성대로 다시 만든다."""
+    changes, notes = [], []
+    blocks, lab_c = div_blocks(ws)
+    cols, hdr = month_cols(ws)
+    if not blocks or not cols:
+        return changes, notes
+    L = get_column_letter
+    cat = div_categories(blocks)
+    rows_of = lambda kind, k: [b["rows"][k] for b in blocks if cat[b["row"]] == kind and b["rows"].get(k)]
+    usd_d, etf_d, kr_d = rows_of("usd", "div"), rows_of("etf", "div"), rows_of("kr", "div")
+    usd_h, etf_h, kr_h = rows_of("usd", "hold"), rows_of("etf", "hold"), rows_of("kr", "hold")
+    lab = {}
+    for r in range(blocks[-1]["row"], ws.max_row + 1):
+        for c in range(1, lab_c + 1):
+            k = _norm_label(ws.cell(r, c).value)
+            if k and k not in lab:
+                lab[k] = r
+    R = {k: lab.get(k) for k in ("미-$계", "한-\\계", "미-\\계", "미-$수익률", "한-\\수익률", "미-\\수익률", "월말환율", "원화환산액", "총투자액", "월배당계")}
+    tot_c = next((c for c in range(max(cols.values()) + 1, max(cols.values()) + 3) if str(ws.cell(hdr, c).value or "").strip() == "계"), None)
+    sumf = lambda C, rows: "+".join(f"{C}{r}" for r in rows) or "0"
+
+    KUS, KKR, KETF = "미-$계", "한-\\계", "미-\\계"
+    r_us, r_kr, r_etf, r_fx, r_conv = R[KUS], R[KKR], R[KETF], R["월말환율"], R["원화환산액"]
+    first_c, last_c = L(min(cols.values())), L(max(cols.values()))
+
+    def want(C, key, is_total):
+        if key == KUS:
+            return None if is_total else "=" + sumf(C, usd_d)
+        if key == KKR:
+            return f"=SUM({first_c}{r_kr}:{last_c}{r_kr})" if is_total else "=" + sumf(C, kr_d)
+        if key == KETF:
+            return None if is_total else "=" + sumf(C, etf_d)
+        if key == "미-$수익률" and r_us:
+            return f"=IFERROR({C}{r_us}/({sumf(C, usd_h)}),0)"
+        if key == "한-\\수익률" and r_kr:
+            return f"=IFERROR({C}{r_kr}/({sumf(C, kr_h)}),0)"
+        if key == "미-\\수익률" and r_etf:
+            return f"=IFERROR({C}{r_etf}/({sumf(C, etf_h)}),0)"
+        if key == "원화환산액" and r_us and r_fx:
+            return f"={C}{r_us}*{C}{r_fx}"
+        if key == "총투자액" and r_fx:
+            return f"=({sumf(C, etf_h + kr_h)})+{C}{r_fx}*({sumf(C, usd_h)})"
+        if key == "월배당계" and r_conv and r_etf and r_kr:
+            return f"={C}{r_conv}+{C}{r_etf}+{C}{r_kr}"
+        return None
+
+    refs = lambda f: sorted(re.findall(r"[A-Z]+\d+", f or ""))
+    for key, r in R.items():
+        if not r or key == "월말환율":
+            continue
+        fixed = 0
+        targets = [(L(c), False) for c in cols.values()] + ([(L(tot_c), True)] if tot_c else [])
+        for C, is_total in targets:
+            f = want(C, key, is_total)
+            if not f:
+                continue
+            old = ws.cell(r, column_index_from_string(C)).value
+            if old is None and is_total:
+                continue
+            if isinstance(old, str) and old.startswith("=") and "#REF" not in old and refs(old) == refs(f):
+                continue
+            changes.append((f"{C}{r}", "fml", f, None, ""))
+            fixed += 1
+        if fixed:
+            changes[-1] = changes[-1][:4] + (f"'{key}' 줄 수식 {fixed}칸: 모든 종목 블록 기준으로 다시 만듦(#REF!·빠진 종목·오타 참조 정리)",)
+
+    # 오른쪽 '종합 배당소득' 표
+    pos = next(((r, c) for r in range(1, 6) for c in range(lab_c + 1, ws.max_column + 1) if str(ws.cell(r, c).value or "").strip() == "종합 배당소득"), None)
+    if not pos:
+        return changes, notes
+    rh = next((r for r in range(pos[0], pos[0] + 5) if any(str(ws.cell(r, c).value or "").strip() == "1월" for c in range(pos[1], pos[1] + 6))), None)
+    if not rh:
+        return changes, notes
+    rcols = {}
+    for c in range(pos[1], pos[1] + 20):
+        m = re.fullmatch(r"\s*(\d{1,2})\s*월\s*", str(ws.cell(rh, c).value or ""))
+        if m:
+            rcols[int(m.group(1))] = c
+    by_div = {b["rows"]["div"]: b for b in blocks if b["rows"].get("div")}
+    name_rows, special, used = [], {}, set()
+    r = rh + 1
+    while r <= ws.max_row:
+        nm = str(ws.cell(r, pos[1]).value or "").strip()
+        if not nm:
+            if r > rh + 3 and not any(ws.cell(r + i, pos[1]).value for i in range(1, 4)):
+                break
+            r += 1
+            continue
+        k = nm.replace(" ", "")
+        if k in ("소계", "환산계", "합계", "국장"):
+            special.setdefault(k, []).append(r)
+        else:
+            refs = set()
+            for c in rcols.values():
+                v = ws.cell(r, c).value
+                if isinstance(v, str) and v.startswith("="):
+                    refs |= {int(x) for x in re.findall(r"[A-Z]+(\d+)", v)}
+            names = {by_div[x]["name"] for x in refs if x in by_div}
+            grp = [b for b in blocks if b["name"] in names and b["rows"].get("div")]
+            name_rows.append((r, nm, grp))
+            used |= {b["row"] for b in grp}
+        r += 1
+    kr_grp = [b for b in blocks if cat[b["row"]] == "kr" and b["row"] not in used and b["rows"].get("div")]
+    plans = list(name_rows) + [(x, "국장", kr_grp) for x in special.get("국장", [])]
+    for r, nm, grp in plans:
+        if not grp:
+            continue
+        fixed = 0
+        for m, c in rcols.items():
+            mc = L(cols[m]) if m in cols else None
+            if not mc:
+                continue
+            f = "=" + "+".join(f"{mc}{b['rows']['div']}" for b in grp)
+            old = ws.cell(r, c).value
+            if isinstance(old, (int, float)) and old != 0:
+                continue                                       # 직접 적은 숫자는 그대로
+            if isinstance(old, str) and old.startswith("=") and "#REF" not in old and \
+                    sorted(re.findall(r"[A-Z]+\d+", old)) == sorted(re.findall(r"[A-Z]+\d+", f)):
+                continue
+            changes.append((f"{L(c)}{r}", "fml", f, None, ""))
+            fixed += 1
+        if fixed:
+            changes[-1] = changes[-1][:4] + (f"종합 배당소득 '{nm}' {fixed}칸: 같은 종목의 모든 계좌 블록 합으로",)
+    # 합계 = 환산 계 + 원화 ETF 소계 + 국장
+    sub, conv, tot, kj = special.get("소계", []), special.get("환산계", []), special.get("합계", []), special.get("국장", [])
+    if tot and conv:
+        won_sub = [x for x in sub if x > conv[0]]
+        parts = [conv[0]] + won_sub[:1] + kj[:1]
+        fixed = 0
+        for m, c in rcols.items():
+            f = "=" + "+".join(f"{L(c)}{x}" for x in parts)
+            if not kj and r_kr and m in cols:                  # 국장 줄이 없으면 왼쪽 '한 - ₩ 계'를 바로 더함
+                f += f"+{L(cols[m])}{r_kr}"
+            old = ws.cell(tot[0], c).value
+            if not (isinstance(old, str) and sorted(re.findall(r"[A-Z]+\d+", old)) == sorted(re.findall(r"[A-Z]+\d+", f))):
+                changes.append((f"{L(c)}{tot[0]}", "fml", f, None, ""))
+                fixed += 1
+        if fixed:
+            changes[-1] = changes[-1][:4] + (f"종합 배당소득 '합계' {fixed}칸: 달러 환산 + 국내상장 ETF + 국내주식(국장) 모두 포함",)
+    left = [b["name"] for b in blocks if cat[b["row"]] != "kr" and b["row"] not in used and b["rows"].get("div")]
+    for nm in dict.fromkeys(left):
+        notes.append(f"'{nm}' 은 오른쪽 종합 배당소득 표에 줄이 없어 대시보드 합계에서 빠짐 — 표에 이름 줄을 하나 추가하면 다음부터 자동으로 채움")
+    return changes, notes
+
+
+def div_events(mkt, ticker):
+    """[(락일, 그 당시 주식 수 기준 1주 배당)]"""
+    c = mkt.chart(ticker) if ticker else None
+    if not c:
+        return []
+    out = []
+    for d, a in c.get("divs", []):
+        f = 1.0
+        for sd, ratio in c.get("splits", []):
+            if sd >= d and ratio > 0:
+                f *= ratio
+        out.append((d, a * f))
+    return out
+
+
+def _block_values(ws, wv, b, cols, year):
+    """{(연, 월): dict(qty, hold, div, dps)} — 숫자만"""
+    out = {}
+    for m, c in cols.items():
+        x = {}
+        for k in ("qty", "hold", "div", "dps"):
+            r = b["rows"].get(k)
+            x[k] = num(wv.cell(r, c).value) if r and wv is not None else None
+        out[(year, m)] = x
+    return out
+
+
+LAGS = (0, 3, 7, 10, 14, 17, 20, 24, 28, 31, 35, 38, 42, 45)
+
+
+def _pay_month(d, lag):
+    x = dt.date.fromisoformat(d) + dt.timedelta(days=lag)
+    return x.year, x.month
+
+
+def _paid(events, y, m, lag):
+    """락일 + lag 일(대략적인 지급일)이 (y, m) 에 드는 배당 합"""
+    return sum(a for d, a in events if _pay_month(d, lag) == (y, m))
+
+
+def fit_block(hist, events):
+    """최근 기록된 달(배당>0)과 실제 배당을 맞춰 보고 (지급까지 걸리는 날 수, 세후 비율, 맞은 달 수) 를 찾는다.
+    기록과 충분히 맞지 않으면 None (자동으로 채우지 않음)."""
+    rec = [(ym, x) for ym, x in sorted(hist.items()) if (x.get("div") or 0) > 0 and (x.get("qty") or 0) > 0][-6:]
+    if len(rec) < 2:
+        return None
+    best = None
+    for lag in LAGS:
+        ratios = []
+        for (y, m), x in rec:
+            g = x["qty"] * _paid(events, y, m, lag)
+            if g > 0:
+                ratios.append(x["div"] / g)
+        good = sorted(q for q in ratios if 0.5 <= q <= 1.1)
+        if len(good) < 2:
+            continue
+        med = good[len(good) // 2]
+        tight = [q for q in good if abs(q / med - 1) <= 0.08]
+        if len(tight) < max(2, 0.6 * len(rec)):
+            continue
+        cand = (len(tight), -lag, med)
+        if best is None or cand > best:
+            best = cand
+    if not best:
+        return None
+    return dict(k=-best[1], ratio=best[2], hits=best[0], months=len(rec))
+
+
+def _edit1(a, b):
+    if abs(len(a) - len(b)) > 1:
+        return False
+    if len(a) == len(b):
+        return sum(x != y for x, y in zip(a, b)) <= 1 or sorted(a) == sorted(b)
+    s, t = (a, b) if len(a) < len(b) else (b, a)
+    return any(s == t[:i] + t[i + 1:] for i in range(len(t)))
+
+
+def ticker_candidates(name, tmap, alias, kr_cands):
+    nm = (name or "").strip()
+    up = re.sub(r"\s+", " ", nm).upper()
+    out = [tmap.get(up), alias.get(nm), (alias.get(nm.upper()) or None)]
+    if not HANGUL.search(nm):
+        key = re.sub(r"[^A-Z]", "", up)
+        if re.fullmatch(r"[A-Z.]{1,6}", up):
+            out.append(up)
+        us = {t for t in tmap.values() if t and re.fullmatch(r"[A-Z.]{1,6}", t)}
+        out += sorted(t for t in us if len(key) >= 3 and _edit1(key, t.replace(".", "")))
+    if kr_cands and (HANGUL.search(nm) or not out[0]):
+        out += kr_cands(nm)
+    return [t for t in dict.fromkeys(x for x in out if x)]
+
+
+def plan_div_auto(ws, wv, year, mkt, today, tmap, alias, kr_cands, txs, prev=None, held=None):
+    """끝난 달의 빈 칸(총 배당금·보유주·주당배당·보유액)을 실제 배당 이력으로 채운다.
+    시트에 이미 적힌 마지막 달 다음부터만 채우고, 직접 적은 값은 건드리지 않는다.
+    종목·계좌 블록마다 지난 기록으로 '지급 달·세후 비율'을 맞춰 보고, 기록과 맞지 않으면 건너뛴다."""
+    changes, notes, filled = [], [], []
+    blocks, _ = div_blocks(ws)
+    cols, _ = month_cols(ws)
+    if not blocks or not cols:
+        return changes, notes, filled
+    L = get_column_letter
+    cat = div_categories(blocks)
+    last_m = 0
+    for b in blocks:
+        r = b["rows"].get("div")
+        for m, c in cols.items():
+            if r and (num(wv.cell(r, c).value) or 0) > 0:
+                last_m = max(last_m, m)
+    todo = [m for m in sorted(cols) if m > last_m and month_end(year, m) < today]
+    if not todo:
+        return changes, notes, filled
+    need_q, manual = [], []
+    pblocks = div_blocks(prev[0])[0] if prev else []
+    pcols = month_cols(prev[0])[0] if prev else {}
+    for b in blocks:
+        if not b["rows"].get("div") or not b["name"]:
+            continue
+        hist = _block_values(ws, wv, b, cols, year)
+        pb = next((x for x in pblocks if x["name"] == b["name"] and _key(x["broker"]) == _key(b["broker"])), None) \
+            or next((x for x in pblocks if x["name"] == b["name"]), None)
+        if pb:
+            hist.update(_block_values(prev[0], prev[1], pb, pcols, year - 1))
+        last = max((ym for ym, x in hist.items() if x.get("qty")), default=None)
+        # 주식 수가 빈 달은 앞 달 값을 이어 씀(기록 맞춰보기용)
+        q = None
+        for ym in sorted(hist):
+            if hist[ym].get("qty"):
+                q = hist[ym]["qty"]
+            elif q is not None:
+                hist[ym]["qty"] = q
+        fit, tk = None, None
+        cands = ticker_candidates(b["name"], tmap, alias, kr_cands)
+        for t in cands:
+            ev = div_events(mkt, t)
+            f = fit_block(hist, ev) if ev else None
+            if f and (fit is None or (f["hits"], -cands.index(t)) > (fit["hits"], -cands.index(tk))):
+                fit, tk = f, t
+        if not fit:
+            # 지금 보유 중인 미국 종목만 알려 줌(국내 종목은 보유주 안내로, 판 종목은 생략)
+            if cat[b["row"]] == "usd" and any((x.get("div") or 0) > 0 for x in hist.values()) \
+                    and (held is None or any(t.upper() in held for t in cands)):
+                manual.append(b["name"] + ("(" + " ".join(b["broker"].split()) + ")" if b["broker"] else ""))
+            continue
+        ev = div_events(mkt, tk)
+        won = cat[b["row"]] != "usd"
+        if not won and held is not None and tk.upper() not in held:
+            continue                                           # 지금 안 갖고 있는 종목(매도) — 채우지 않음
+        splits = ((mkt.chart(tk) or {}).get("splits", []))
+        brokers = [_key(x) for x in re.split(r"[+,/·]|\s{2,}|\n", b["broker"] or "") if _key(x)]
+        if not last:
+            continue
+        qty, hold = hist[last]["qty"], hist[last].get("hold")
+        since = month_end(*last)
+        base_day, done_splits = since.isoformat(), set()
+        mine = [t for t in txs or [] if t.get("type") in ("buy", "sell") and (t.get("ticker") or "").upper() == tk.upper()
+                and (not brokers or any(k in _key(t.get("broker")) or _key(t.get("broker")) in k for k in brokers))]
+        for m in todo:
+            c = cols[m]
+            r = b["rows"]["div"]
+            if wv.cell(r, c).value not in (None, ""):
+                continue
+            dps = _paid(ev, year, m, fit["k"])
+            ex_dates = [d for d, _ in ev if _pay_month(d, fit["k"]) == (year, m)]
+            upto = max(ex_dates) if ex_dates else month_end(year, m).isoformat()
+            mine_q = num(wv.cell(b["rows"]["qty"], c).value) if b["rows"].get("qty") else None
+            if won:
+                # 국내 상장 종목은 매수 기록이 대시보드에 없어 주식 수를 알 수 없음 → 그 달 보유주를 적어둔 경우만 계산
+                if not mine_q:
+                    if dps > 0:
+                        need_q.append(f"{b['name']}{'(' + b['broker'].replace(chr(10), ' ') + ')' if b['broker'] else ''} {m}월")
+                    continue
+                qty = mine_q
+            for sd, ratio in splits:                           # 그 사이 분할·병합(기록한 날 당일 분할 포함)
+                if base_day <= sd <= upto and ratio > 0 and sd not in done_splits:
+                    qty *= ratio
+                    done_splits.add(sd)
+            for t in sorted(mine, key=lambda x: x["date"]):
+                if since.isoformat() < t["date"][:10] < upto:
+                    tq, tp = float(t.get("qty") or 0), float(t.get("price") or 0)
+                    if t["type"] == "buy":
+                        hold = (hold or 0) + tq * tp; qty += tq
+                    else:
+                        if qty:
+                            hold = (hold or 0) * max(qty - tq, 0) / qty
+                        qty = max(qty - tq, 0)
+            since = dt.date.fromisoformat(upto) - dt.timedelta(days=1) if ex_dates else month_end(year, m)
+            if mine_q:
+                qty = mine_q                                   # 그 달 보유주를 직접 적었으면 그 값
+            if dps <= 0 or qty <= 0:
+                continue
+            amt = round(qty * dps * fit["ratio"], 0 if won else 2)
+            changes.append((f"{L(c)}{r}", "num", amt, None,
+                            f"{b['name']}{'(' + b['broker'] + ')' if b['broker'] else ''} {m}월 배당 {amt:,} "
+                            f"= {qty:g}주 × {dps:g} × 세후 {fit['ratio']:.3f} ({tk}, 지난 {fit['months']}달 중 {fit['hits']}달로 확인)"))
+            filled.append(dict(month=f"{year}-{m:02d}", ticker=tk, name=b["name"], broker=b["broker"], cell=f"{L(c)}{r}", amount=amt))
+            for k, v in (("qty", round(qty, 6)), ("dps", round(dps, 4)), ("hold", round(hold, 2) if hold else None)):
+                rr = b["rows"].get(k)
+                if rr and v and wv.cell(rr, c).value in (None, ""):
+                    changes.append((f"{L(c)}{rr}", "num", v, None, ""))
+    if manual:
+        notes.append("배당 시기·금액이 들쭉날쭉해 자동으로 못 채운 종목(받은 금액만 직접 입력): " + ", ".join(manual))
+    if need_q:
+        notes.append("국내 상장 종목은 그 달 '총 보유주'만 적어두면 다음에 켤 때 배당금·주당배당이 자동으로 채워져요: " + ", ".join(need_q))
+    return changes, notes, filled
 
 
 def dividend_changes(wbv, mkt, tmap, sheet_date, today):

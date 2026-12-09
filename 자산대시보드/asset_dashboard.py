@@ -952,7 +952,7 @@ def build(paths, offline=False, mkt=None):
         usHistory=us_hist, current=current, snapshots=snaps, networth=networth,
         realized=merge_realized(realized_by_year(us_sheets, kr_years), tx_realized),
         tax=dict(us=US_WITHHOLD, kr=KR_WITHHOLD), overlay=overlay,
-        tx=all_txs, txNotes=tx_notes, baseDate=base_date,
+        tx=all_txs, txNotes=tx_notes, baseDate=base_date, divAuto=list(load_json(DIV_AUTO_PATH, {}).values()),
     )
 
 
@@ -1028,6 +1028,43 @@ def resolve_kr(mkt):
     return f
 
 
+def kr_candidates(mkt):
+    """배당시트 이름(줄임·오타 포함) → 후보 종목코드들. 이름을 조금씩 줄여 가며 네이버에서 찾는다(최대 6개)."""
+    path = os.path.join(CACHE_DIR, "kr_cands.json")
+    cache = load_json(path, {})
+
+    def f(name):
+        nm = re.sub(r"\s+", " ", (name or "").strip())
+        if not nm or mkt.offline:
+            return cache.get(nm, [])
+        if nm in cache:
+            return cache[nm]
+        tries = [nm, re.sub(r"(증권상장지수투자|상장지수투자|증권|분배금)$", "", nm).strip()]
+        words = tries[-1].split(" ")
+        while len(words) > 1:
+            words = words[:-1]
+            tries.append(" ".join(words))
+        if HANGUL_RE.search(tries[-1]) and len(tries[-1]) > 6:
+            tries.append(tries[-1][:-2])
+        out = []
+        for q in dict.fromkeys(t for t in tries if t):
+            try:
+                d = json.loads(mkt._get("https://ac.stock.naver.com/ac?q=" + urllib.parse.quote(q) + "&target=stock", 8))
+            except Exception:
+                continue
+            out += [i["code"] for i in d.get("items", []) if i.get("nationCode") == "KOR"]
+            if len(dict.fromkeys(out)) >= 6:
+                break
+        cache[nm] = list(dict.fromkeys(out))[:6]
+        save_json(path, cache)
+        return cache[nm]
+    return f
+
+
+HANGUL_RE = re.compile(r"[가-힣]")
+DIV_AUTO_PATH = os.path.join(CACHE_DIR, "div_auto.json")      # 자동으로 채운 배당 칸(나중에 직접 입력하면 더하지 않고 바꿈)
+
+
 def portfolio_path(paths):
     for p in paths:
         wb, _ = open_book(p)
@@ -1048,7 +1085,8 @@ def save_dividends(paths, mkt, entries):
     try:
         with EXCEL_LOCK:
             return excel_fix.write_dividends(target, entries, mkt, ticker_map(), load_json(TICKER_PATH, {}), decrypt_book,
-                                             os.path.join(BASE, "output"), get_password=lambda: _PASSWORD)
+                                             os.path.join(BASE, "output"), get_password=lambda: _PASSWORD,
+                                             auto_cells=load_json(DIV_AUTO_PATH, {}))
     except PermissionError:
         raise FriendlyError("엑셀 파일이 열려 있어 엑셀에는 기록하지 못했습니다(대시보드에는 저장됨). 엑셀을 닫고 다시 저장해주세요.")
 
@@ -1071,7 +1109,7 @@ def excel_locked(path):
     return any(os.path.exists(os.path.join(d, pre + b[k:])) for pre, k in (("~$", 0), ("~$", 2)))
 
 
-def fix_excel(paths, mkt, save=True, log=None):
+def fix_excel(paths, mkt, save=True, log=None, held=None):
     """미국포트폴리오 엑셀을 그 시점 기준(종가·배당·환율·Q~Z 수식)으로 바로잡고,
     끝난 분기의 시트가 없으면 대시보드에 입력한 매수·매도로 새로 만들어 같은 자리에 저장"""
     try:
@@ -1097,7 +1135,13 @@ def fix_excel(paths, mkt, save=True, log=None):
             res = excel_fix.fix_portfolio(target, mkt, tmap, load_json(TICKER_PATH, {}), decrypt_book,
                                           sheet_name_date, out_dir, save=save, log=log or (lambda *x: None),
                                           get_password=lambda: _PASSWORD, resolve_kr=resolve_kr(mkt),
-                                          txs=us_trades(all_tx, tmap))
+                                          txs=us_trades(all_tx, tmap), txs_all=all_tx, kr_cands=kr_candidates(mkt),
+                                          held=held)
+            if res.get("saved") and res.get("divFilled"):
+                auto = load_json(DIV_AUTO_PATH, {})
+                for x in res["divFilled"]:
+                    auto[f"{x['sheet']}!{x['cell']}"] = x
+                save_json(DIV_AUTO_PATH, auto)
             if res.get("saved") and res.get("created"):   # 새 시트에 넣은 매매는 표시해 두어 대시보드에서 두 번 더하지 않게
                 for c in res["created"]:
                     for i in c["used"]:
@@ -1116,6 +1160,13 @@ def fix_excel(paths, mkt, save=True, log=None):
     return res
 
 
+def held_tickers(data):
+    """지금 보유 중인 종목 티커(대시보드 기준: 엑셀 + 입력한 매매)"""
+    if not data:
+        return None
+    return {str(h["ticker"]).upper() for h in data.get("current", []) if h.get("ticker") and h.get("qty", 0) > 1e-9}
+
+
 def auto_update(app):
     """대시보드를 켤 때 한 번: 끝난 분기 시트 만들기 + 전체 보정을 알아서 하고 결과를 남긴다."""
     st = dict(at=dt.datetime.now().strftime("%Y-%m-%d %H:%M"), status="running")
@@ -1123,8 +1174,9 @@ def auto_update(app):
     if app.data is not None:
         app.data["autoUpdate"] = st
     try:
-        res = fix_excel(app.paths, app.mkt, save=True)
+        res = fix_excel(app.paths, app.mkt, save=True, held=held_tickers(app.data))
         st.update(status="saved" if res.get("saved") else "nochange", total=res.get("total", 0),
+                  divFilled=res.get("divFilled", []) if res.get("saved") else [],
                   created=[dict(sheet=c["sheet"], trades=c["trades"], notes=c["notes"]) for c in res.get("created", [])],
                   sheets=[dict(sheet=x["sheet"], n=len(x["changes"]), changes=x["changes"][:40]) for x in res["sheets"] if x["changes"]],
                   backup=os.path.basename(res.get("backup") or ""))
@@ -1142,6 +1194,7 @@ def auto_update(app):
         with open(os.path.join(BASE, "output", "자동업데이트_내역.txt"), "a", encoding="utf-8") as f:
             f.write(f"\n[{st['at']}] {st['status']} 수정 {st.get('total', 0)}곳"
                     + "".join(f"\n  새 시트 {c['sheet']} (매매 {c['trades']}건 반영)" for c in st.get("created", []))
+                    + "".join(f"\n  배당 자동 기록 {x['month']} {x['name']} {x['amount']}" for x in st.get("divFilled", []))
                     + (f"\n  {st['error']}" if st.get("error") else ""))
     except Exception:
         pass
@@ -1296,7 +1349,7 @@ def make_handler(app):
                 return self._send(200, json.dumps(dict(ok=True, result=res, error=err, data=app.refresh()), ensure_ascii=False, default=str))
             if u.path == "/api/fixexcel":
                 try:
-                    res = fix_excel(app.paths, app.mkt, save=bool(body.get("save")))
+                    res = fix_excel(app.paths, app.mkt, save=bool(body.get("save")), held=held_tickers(app.data))
                 except FriendlyError as e:
                     return self._send(200, json.dumps(dict(ok=False, error=str(e)), ensure_ascii=False))
                 except Exception as e:

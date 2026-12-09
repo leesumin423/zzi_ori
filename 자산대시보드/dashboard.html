@@ -285,7 +285,7 @@ a.more:hover{text-decoration:underline}
 <div class="card" id="autoCard"><h3>자동 업데이트</h3><div class="cap">대시보드를 켤 때마다 알아서 돌아요. ① 분기가 끝났는데 시트가 없으면 <b>새 분기 시트</b>(예: 미국주식_26년말)를 지난 시트 양식 그대로 만들고, ✏️ 기록 입력에 넣은 <b>매수·매도</b>로 주식수·평단·매도 칸을 채웁니다. ② 모든 시트의 종가·배당·환율·Q~Z 수식을 맞춥니다. 바뀐 게 있을 때만 저장하고, 엑셀이 열려 있으면 건너뛰었다가 다음에 켤 때 다시 해요.</div><div id="autoOut"></div></div>
 <div class="card" id="fixCard">
   <h3>엑셀 분기말 보정 (직접 실행)</h3>
-  <div class="cap">미국포트폴리오 엑셀의 시트를 그 시점 기준으로 바로잡습니다. <b>미국주식_…</b>: 종가(K열) · 1회 배당과 지급주기 · 분기말 환율(서울외국환중개) · 원화환산의 고정 환율(1400/1350) · Q~Z 분산종목(수량 확인, 같은 종목 행 맞춤, 빠진 종목 줄 추가). <b>배당시트(연도)</b>: 매달 월말 환율. <b>전체주식현황_연말</b>: 'NN년 종가'를 그해 마지막 거래일 종가로. 차트·서식·다른 시트는 그대로 두고, 같은 비밀번호로 다시 잠가 <b>data 폴더의 원본 자리에 저장</b>합니다. 고치기 전 원본은 output\백업 폴더에 그대로 남습니다.</div>
+  <div class="cap">미국포트폴리오 엑셀의 시트를 그 시점 기준으로 바로잡습니다. <b>미국주식_…</b>: 종가(K열) · 1회 배당과 지급주기 · 분기말 환율(서울외국환중개) · 원화환산의 고정 환율(1400/1350) · Q~Z 분산종목(수량 확인, 같은 종목 행 맞춤, 빠진 종목 줄 추가). <b>배당시트(연도)</b>: 매달 월말 환율, 합계·환산·종합 배당소득 수식 다시 맞춤, 끝난 달의 배당금 자동 기록(지난 기록으로 지급 시기·세후 비율을 배워서 계산, 빈 칸만 채움), 새해가 되면 새 연도 시트 생성. <b>전체주식현황_연말</b>: 'NN년 종가'를 그해 마지막 거래일 종가로. 차트·서식·다른 시트는 그대로 두고, 같은 비밀번호로 다시 잠가 <b>data 폴더의 원본 자리에 저장</b>합니다. 고치기 전 원본은 output\백업 폴더에 그대로 남습니다.</div>
   <div style="display:flex;gap:8px;flex-wrap:wrap"><button class="btn" id="fixPreview">① 무엇이 바뀌는지 보기</button><button class="btn pri" id="fixApply">② 엑셀에 반영</button></div>
   <div id="fixOut" style="margin-top:12px"></div>
 </div>
@@ -885,8 +885,9 @@ function dqRows(){
     const qty=st.qty??h.qty, auto=+(qty*dps*(1-tax)).toFixed(h.market==='US'?2:0);
     const expect=(h.exMonths||[]).length>=10 || (h.exMonths||[]).includes(mo);
     const already=done.some(t=>(t.ticker||'')===(h.ticker||'') && (t.broker||'')===(h.broker||''));
-    return {h,k,st,dps,qty,amt:st.amt??auto,expect,already,cur:h.market==='US'?'USD':'KRW',
-            on: st.on ?? (expect && !already)};
+    const autoX=(D.divAuto||[]).some(x=>x.month===mv && String(x.ticker||'').toUpperCase()===String(h.ticker||'').toUpperCase());
+    return {h,k,st,dps,qty,amt:st.amt??auto,expect,already,autoX,cur:h.market==='US'?'USD':'KRW',
+            on: st.on ?? (expect && !already && !autoX)};
   }).filter(r=>$('#dqAll').checked || r.expect || r.st.on || r.already)
     .sort((a,b)=>(b.expect-a.expect)||a.h.name.localeCompare(b.h.name));
 }
@@ -895,7 +896,7 @@ function renderDQ(){
   const R=dqRows();
   const f=(r)=>r.cur==='USD'?usd(r.amt):won(r.amt);
   $('#dqTbl').innerHTML=`<tr><th>받음</th><th style="text-align:left">종목</th><th>계좌</th><th>주식수</th><th>1주 배당</th><th>세후 금액</th><th></th></tr>`+
-    (R.length? R.map(r=>`<tr data-k="${esc(r.k)}"><td><input type="checkbox" class="dq-on" ${r.on?'checked':''}></td><td style="text-align:left">${esc(r.h.name)} <span class="sub">${esc(r.h.ticker||'')}</span>${r.expect?'<span class="tag">이번 달</span>':''}${r.already?'<span class="tag w">입력됨</span>':''}</td><td>${esc(r.h.broker||'')}</td>
+    (R.length? R.map(r=>`<tr data-k="${esc(r.k)}"><td><input type="checkbox" class="dq-on" ${r.on?'checked':''}></td><td style="text-align:left">${esc(r.h.name)} <span class="sub">${esc(r.h.ticker||'')}</span>${r.expect?'<span class="tag">이번 달</span>':''}${r.already?'<span class="tag w">입력됨</span>':''}${r.autoX&&!r.already?'<span class="tag w" title="엑셀 배당시트에 자동으로 채워졌어요. 실제 받은 금액이 다르면 고쳐서 저장하면 덮어써요.">자동 입력됨</span>':''}</td><td>${esc(r.h.broker||'')}</td>
       <td><input class="dq-qty" type="number" step="any" value="${+(+r.qty).toFixed(6)}"></td><td><input class="dq-dps" type="number" step="any" value="${+(+r.dps).toFixed(4)}"></td>
       <td><input class="dq-amt" type="number" step="any" value="${r.amt}"> <span class="sub">${r.cur==='USD'?'$':'원'}</span></td><td class="sub">${f(r)}</td></tr>`).join('')
      : `<tr><td colspan="7" class="sub">이 달에 배당 예정인 종목이 없어요. '배당 안 나오는 달 종목도 보기'를 켜면 전체가 나와요.</td></tr>`);
@@ -952,7 +953,9 @@ function renderAuto(){
   home.classList.toggle('hide', a.status==='nochange');
   const det=(a.sheets||[]).map(s=>`<details><summary><b>${esc(s.sheet)}</b> <span class="sub">${s.n}곳</span></summary><div class="tbl"><table>${s.changes.map(c=>`<tr><td>${c.cell}</td><td>${esc(c.why)}</td></tr>`).join('')}</table></div></details>`).join('');
   const mk=made.map(c=>`<p><span class="badge ok">새 시트</span> <b>${esc(c.sheet)}</b> — 매수·매도 ${c.trades}건 반영${c.notes.length?'<br>'+c.notes.map(n=>'<span class="sub">· '+esc(n)+'</span>').join('<br>'):''}</p>`).join('');
-  out.innerHTML=`<p>${badge} ${line}</p>${mk}${det}`;
+  const df=(a.divFilled||[]);
+  const dv=df.length?`<details open><summary><span class="badge ok">배당 자동 기록</span> ${df.length}건</summary><div class="tbl"><table>${df.map(x=>`<tr><td>${esc(x.sheet||'')} ${esc(x.cell||'')}</td><td>${esc(x.month)}</td><td style="text-align:left">${esc(x.name)} <span class="sub">${esc(x.ticker)}</span></td><td>${esc((x.broker||'').replace(/\s+/g,' '))}</td><td>${(+x.amount).toLocaleString()}</td></tr>`).join('')}</table></div><p class="sub">실제 받은 금액과 다르면 '배당 빠르게 입력'에서 고쳐 저장하면 덮어써요.</p></details>`:'';
+  out.innerHTML=`<p>${badge} ${line}</p>${mk}${dv}${det}`;
   }
   if((!a||a.status==='running') && !autoTimer){
     autoTimer=setInterval(async()=>{
