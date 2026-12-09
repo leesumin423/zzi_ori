@@ -305,6 +305,36 @@ a.more:hover{text-decoration:underline}
 <script>
 let D = __DATA__;
 const STATIC = !!D;
+if(!STATIC){   // 로그인이 풀리면(프로그램을 다시 켰을 때 등) 비밀번호 화면으로
+  const _fetch = window.fetch.bind(window);
+  window.fetch = async (...a) => { const r = await _fetch(...a); if(r.status===401){ location.replace('/'); throw new Error('login'); } return r; };
+}
+async function unlockSnapshot(){
+  // '마지막 화면' 파일: 대시보드 비밀번호로 잠근 데이터를 이 브라우저 안에서만 푼다 (AES-GCM, PBKDF2-SHA256)
+  const E = D.__enc, b64 = x => Uint8Array.from(atob(x), c=>c.charCodeAt(0));
+  const box = document.createElement('div');
+  box.style.cssText = 'position:fixed;inset:0;z-index:99;background:var(--bg,#f6f7f9);display:flex;align-items:flex-start;justify-content:center;padding:16vh 16px 0';
+  box.innerHTML = `<form style="width:100%;max-width:340px;padding:28px 24px;background:var(--surface,#fff);border:1px solid var(--ring,#d0d5dd);border-radius:14px;font:15px/1.6 system-ui,'Malgun Gothic',sans-serif;color:var(--ink,#1d2433)">
+    <h2 style="font-size:19px;margin:0 0 4px">🔒 내 자산 대시보드 (마지막 화면)</h2>
+    <p style="margin:0 0 16px;font-size:13px;opacity:.7">대시보드 비밀번호를 입력하세요.</p>
+    <input type="password" autofocus style="width:100%;box-sizing:border-box;font:inherit;padding:10px 12px;border:1px solid var(--ring,#d0d5dd);border-radius:8px;background:transparent;color:inherit">
+    <button style="width:100%;margin-top:12px;font:inherit;font-weight:600;padding:10px;border:0;border-radius:8px;background:#2f6fed;color:#fff;cursor:pointer">열기</button>
+    <div class="err" style="color:#d92d20;font-size:13px;min-height:20px;margin-top:8px"></div></form>`;
+  document.body.appendChild(box);
+  if(!(window.crypto && crypto.subtle)){ box.querySelector('.err').textContent='이 브라우저에서는 잠긴 화면을 열 수 없어요. 엣지나 크롬으로 열어 주세요.'; return false; }
+  return await new Promise(res=>{
+    box.querySelector('form').onsubmit = async e=>{
+      e.preventDefault(); const btn=box.querySelector('button'); btn.disabled=true;
+      try{
+        const base = await crypto.subtle.importKey('raw', new TextEncoder().encode(box.querySelector('input').value.trim()), 'PBKDF2', false, ['deriveKey']);
+        const salt = Uint8Array.from(E.salt.match(/../g).map(h=>parseInt(h,16)));
+        const key = await crypto.subtle.deriveKey({name:'PBKDF2', salt, iterations:E.iter, hash:'SHA-256'}, base, {name:'AES-GCM', length:256}, false, ['decrypt']);
+        const pt = await crypto.subtle.decrypt({name:'AES-GCM', iv:b64(E.iv)}, key, b64(E.ct));
+        D = JSON.parse(new TextDecoder().decode(pt)); box.remove(); res(true);
+      }catch(x){ box.querySelector('.err').textContent='비밀번호가 맞지 않아요.'; btn.disabled=false; }
+    };
+  });
+}
 const $ = s => document.querySelector(s);
 const sum = a => a.reduce((x,y)=>x+(+y||0),0);
 const won = v => v==null||isNaN(v)?'–':Math.round(v).toLocaleString('ko-KR')+'원';
@@ -1057,8 +1087,10 @@ $('#theme').onclick=()=>{ const dark=theme? theme==='dark' : matchMedia('(prefer
 matchMedia('(prefers-color-scheme: dark)').addEventListener('change',()=>{ if(!theme) render(); });
 
 (async function init(){
+  if(STATIC && D.__enc && !(await unlockSnapshot())) return;
   if(STATIC){ OV = lsGet() || OV; $('#liveText').textContent = `정적 스냅샷 · 시세 ${D.generated} 기준`; render(); return; }
   D = await (await fetch('/api/data')).json(); render(); refreshLive(); liveTimer=setInterval(refreshLive,30000);
+  if(D.version) document.body.insertAdjacentHTML('beforeend', `<div class="sub" style="text-align:center;margin:8px 0 18px;font-size:11px;opacity:.6">프로그램 버전 ${esc(D.version)}</div>`);
 })();
 </script>
 </body>

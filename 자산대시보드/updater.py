@@ -16,9 +16,24 @@ FILES = ["asset_dashboard.py", "excel_fix.py", "dashboard.html", "updater.py", "
 BASE = os.path.dirname(os.path.abspath(__file__))
 
 
+def latest_commit():
+    """브랜치의 최신 커밋 번호. raw 주소는 몇 분간 옛 파일을 줄 수 있어, 커밋 번호로 정확히 최신 파일을 받는다."""
+    try:
+        req = urllib.request.Request("https://api.github.com/repos/{}/commits/{}".format(REPO, urllib.parse.quote(BRANCH)),
+                                     headers={"User-Agent": "asset-dashboard-updater", "Accept": "application/vnd.github.sha"})
+        with urllib.request.urlopen(req, timeout=8) as r:
+            sha = r.read().decode().strip()
+        return sha if len(sha) == 40 else None
+    except Exception:
+        return None
+
+
+REF = None
+
+
 def fetch(name):
     url = "https://raw.githubusercontent.com/{}/{}/{}/{}".format(
-        REPO, urllib.parse.quote(BRANCH), urllib.parse.quote(FOLDER), urllib.parse.quote(name))
+        REPO, urllib.parse.quote(REF or BRANCH), urllib.parse.quote(FOLDER), urllib.parse.quote(name))
     req = urllib.request.Request(url, headers={"User-Agent": "asset-dashboard-updater", "Cache-Control": "no-cache"})
     with urllib.request.urlopen(req, timeout=8) as r:
         return r.read()
@@ -26,6 +41,8 @@ def fetch(name):
 
 def main():
     import urllib.error
+    global REF
+    REF = latest_commit()
     new = {}
     try:
         for f in FILES:
@@ -58,7 +75,8 @@ def main():
             fh.write(data)
         os.replace(tmp, path)
         changed.append(f)
-    print("   최신 버전으로 업데이트했습니다: " + ", ".join(changed) if changed else "   이미 최신 버전입니다.")
+    tag = " ({})".format(REF[:7]) if REF else ""
+    print("   최신 버전으로 업데이트했습니다{}: ".format(tag) + ", ".join(changed) if changed else "   이미 최신 버전입니다{}.".format(tag))
 
 
 if __name__ == "__main__":

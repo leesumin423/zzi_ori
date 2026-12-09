@@ -26,8 +26,12 @@
   - data/, cache/, output/ 폴더는 .gitignore 로 커밋되지 않습니다.
 """
 import argparse
+import base64
 import datetime as dt
 import getpass
+import hashlib
+import hmac
+import secrets
 import io
 import json
 import os
@@ -58,6 +62,7 @@ TX_PATH = os.path.join(DATA_DIR, "업데이트기록.json")      # 엑셀 이후
 TICKER_PATH = os.path.join(DATA_DIR, "종목코드.json")
 TEMPLATE = os.path.join(BASE, "dashboard.html")
 SNAPSHOT = os.path.join(BASE, "내자산대시보드.html")   # 프로그램 없이 더블클릭으로 여는 마지막 화면 (커밋 안 함)
+AUTH_PATH = os.path.join(DATA_DIR, "대시보드_비밀번호.json")   # 비밀번호 자체가 아니라 해시만 저장
 UA = {"User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0 Safari/537.36"}
 
 US_WITHHOLD = 0.15     # 미국 배당 원천징수
@@ -129,6 +134,84 @@ def ask_password(prompt):
                 continue
             buf.append(ch); print("*", end="", flush=True)
     return getpass.getpass(prompt)
+
+
+# ─────────────────────────── 대시보드 비밀번호 ───────────────────────────
+# 내가 처음 정한 비밀번호로 실행기·브라우저 화면·'마지막 화면' 파일을 잠근다.
+# data/대시보드_비밀번호.json 에는 PBKDF2 해시와 솔트만 저장하고 비밀번호 자체는 어디에도 남기지 않는다.
+AUTH_ITER = 200_000
+
+
+def _kdf(pw, salt_hex, n=AUTH_ITER):
+    return hashlib.pbkdf2_hmac("sha256", pw.encode("utf-8"), bytes.fromhex(salt_hex), n)
+
+
+def auth_load():
+    a = load_json(AUTH_PATH, None)
+    return a if isinstance(a, dict) and a.get("hash") and a.get("salt") else None
+
+
+def auth_check(pw):
+    a = auth_load()
+    if not a or not pw:
+        return False
+    return hmac.compare_digest(_kdf(pw, a["salt"], a.get("iter", AUTH_ITER)).hex(), a["hash"])
+
+
+def snap_key(pw):
+    """'마지막 화면' 파일 암호화 키 (브라우저에서 같은 비밀번호로 풀 수 있게 PBKDF2-SHA256)"""
+    a = auth_load()
+    return _kdf(pw, a["snapSalt"], a.get("iter", AUTH_ITER)) if a and a.get("snapSalt") else None
+
+
+def app_login():
+    """실행할 때 대시보드 비밀번호 확인. 처음이면 새로 정한다. 맞으면 비밀번호(메모리에만)를 돌려준다."""
+    if not auth_load():
+        print("\n처음 실행이라 대시보드 비밀번호를 정합니다.")
+        print("  · 앞으로 실행할 때와 화면을 열 때 이 비밀번호를 물어봐요 (4자 이상).")
+        print("  · 엑셀 비밀번호와 달라도 되고, 잊어버리면 data 폴더의 '대시보드_비밀번호.json' 을 지우고 다시 정하면 돼요.")
+        for _ in range(3):
+            try:
+                p1 = ask_password("\n새 대시보드 비밀번호: ").strip()
+                if len(p1) < 4:
+                    print("  → 4자 이상으로 정해 주세요."); continue
+                p2 = ask_password("한 번 더 입력: ").strip()
+            except EOFError:
+                raise FriendlyError("비밀번호 입력이 중단됐습니다. 실행기를 다시 더블클릭해 주세요.")
+            if p1 != p2:
+                print("  → 두 번 입력한 비밀번호가 달라요. 다시 정해 주세요."); continue
+            salt, snap = secrets.token_hex(16), secrets.token_hex(16)
+            os.makedirs(DATA_DIR, exist_ok=True)
+            save_json(AUTH_PATH, dict(salt=salt, snapSalt=snap, iter=AUTH_ITER, hash=_kdf(p1, salt).hex(),
+                                      created=dt.datetime.now().strftime("%Y-%m-%d %H:%M")))
+            print("  → 대시보드 비밀번호를 정했어요.")
+            return p1
+        raise FriendlyError("비밀번호를 정하지 못했습니다. 실행기를 다시 더블클릭해 주세요.")
+    for attempt in range(5):
+        try:
+            pw = ask_password("\n대시보드 비밀번호를 입력하고 Enter: ").strip()
+        except EOFError:
+            raise FriendlyError("비밀번호 입력이 중단됐습니다. 실행기를 다시 더블클릭해 주세요.")
+        if auth_check(pw):
+            return pw
+        time.sleep(1)
+        print(f"  → 대시보드 비밀번호가 맞지 않습니다. ({attempt + 1}/5)")
+    raise FriendlyError("대시보드 비밀번호가 5번 틀렸습니다. 잊어버렸다면 data 폴더의 '대시보드_비밀번호.json' 을 지우고 다시 실행해 새로 정하세요.")
+
+
+def _own_version():
+    """지금 디스크에 있는 프로그램 파일 내용의 지문 — 업데이트 뒤 옛 서버가 돌고 있으면 바꿔 켜기 위함"""
+    h = hashlib.sha1()
+    for f in ("asset_dashboard.py", "excel_fix.py", "dashboard.html"):
+        try:
+            with open(os.path.join(BASE, f), "rb") as fh:
+                h.update(fh.read())
+        except OSError:
+            pass
+    return h.hexdigest()[:10]
+
+
+VERSION = _own_version()
 
 
 _PASSWORD = None    # 실행 중 메모리에만 보관 (파일에 쓰지 않음). 화면 수정 때마다 다시 묻지 않기 위함.
@@ -1243,6 +1326,9 @@ def auto_update(app):
         app.data["autoUpdate"] = st
 
 
+SNAP_KEY = None       # 서버 프로세스 메모리에만 (실행기가 환경변수로 넘김)
+
+
 class App:
     def __init__(self, paths, offline=False):
         self.paths, self.offline = paths, offline
@@ -1251,22 +1337,39 @@ class App:
         self.last_seen = time.time()
         self.server = None
         self.auto = None
+        self.sessions = set()                         # 로그인된 브라우저 (메모리에만)
+        self.otps = set(filter(None, [os.environ.pop("ASSET_LOGIN_TOKEN", None)]))   # 실행기가 연 브라우저용 1회용 열쇠
+        self.fails = 0
 
     def refresh(self):
         with self.lock:
             self.data = build(self.paths, self.offline, self.mkt)
             self.data["autoUpdate"] = self.auto
             try:
-                write_static(self.data, SNAPSHOT)
+                if SNAP_KEY:
+                    write_static(self.data, SNAPSHOT, SNAP_KEY)
+                elif os.path.exists(SNAPSHOT):
+                    os.remove(SNAPSHOT)                 # 잠글 수 없으면 옛 (잠기지 않은) 화면 파일은 지움
             except Exception:
                 pass
         return self.data
 
 
-def write_static(data, out):
-    """데이터를 품은 HTML 한 장 — 프로그램을 켜지 않아도 더블클릭으로 마지막 화면을 본다."""
+def write_static(data, out, key=None):
+    """데이터를 품은 HTML 한 장 — 프로그램을 켜지 않아도 더블클릭으로 마지막 화면을 본다.
+    key 가 있으면 데이터를 AES-GCM 으로 잠가, 열 때 대시보드 비밀번호를 물어보고 브라우저 안에서만 푼다."""
+    payload = json.dumps(data, ensure_ascii=False, default=str)
+    if key is not None:
+        from cryptography.hazmat.primitives.ciphers.aead import AESGCM
+        iv = secrets.token_bytes(12)
+        a = auth_load()
+        ct = AESGCM(key).encrypt(iv, payload.encode("utf-8"), None)
+        payload = json.dumps({"__enc": dict(v=1, salt=a["snapSalt"], iter=a.get("iter", AUTH_ITER),
+                                             iv=base64.b64encode(iv).decode(), ct=base64.b64encode(ct).decode())})
+    elif auth_load():
+        raise FriendlyError("대시보드 비밀번호가 설정돼 있어 잠그지 않은 화면 파일은 만들지 않습니다.")
     with open(TEMPLATE, encoding="utf-8") as f:
-        html = f.read().replace("__DATA__", json.dumps(data, ensure_ascii=False, default=str).replace("</", "<\\/"))
+        html = f.read().replace("__DATA__", payload.replace("</", "<\\/"))
     os.makedirs(os.path.dirname(os.path.abspath(out)), exist_ok=True)
     tmp = out + ".tmp"
     with open(tmp, "w", encoding="utf-8") as f:
@@ -1294,10 +1397,53 @@ def make_shortcuts():
         pass
 
 
+LOGIN_HTML = """<!doctype html><html lang="ko"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>내 자산 대시보드</title><style>
+:root{--bg:#f6f7f9;--card:#fff;--ink:#1d2433;--sub:#667085;--ring:#d0d5dd;--pri:#2f6fed;--bad:#d92d20}
+@media (prefers-color-scheme:dark){:root{--bg:#0f1218;--card:#181c25;--ink:#e6e8ee;--sub:#98a2b3;--ring:#344054;--pri:#5b8def;--bad:#f97066}}
+body{margin:0;background:var(--bg);color:var(--ink);font:15px/1.6 system-ui,-apple-system,"Malgun Gothic",sans-serif}
+form{max-width:340px;margin:16vh auto 0;padding:28px 24px;background:var(--card);border:1px solid var(--ring);border-radius:14px}
+h1{font-size:19px;margin:0 0 4px}p{margin:0 0 16px;color:var(--sub);font-size:13px}
+input{width:100%;box-sizing:border-box;font:inherit;padding:10px 12px;border:1px solid var(--ring);border-radius:8px;background:transparent;color:var(--ink)}
+button{width:100%;margin-top:12px;font:inherit;font-weight:600;padding:10px;border:0;border-radius:8px;background:var(--pri);color:#fff;cursor:pointer}
+#e{color:var(--bad);font-size:13px;min-height:20px;margin-top:8px}
+</style></head><body><form id="f"><h1>🔒 내 자산 대시보드</h1><p>대시보드 비밀번호를 입력하세요.</p>
+<input id="pw" type="password" autocomplete="current-password" autofocus><button>열기</button><div id="e"></div></form>
+<script>document.getElementById('f').onsubmit=async e=>{e.preventDefault();const b=e.target.querySelector('button');b.disabled=true;
+try{const r=await(await fetch('/api/login',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({password:document.getElementById('pw').value})})).json();
+if(r.ok){location.replace('/');return;}document.getElementById('e').textContent=r.error||'비밀번호가 맞지 않아요.';}
+catch(x){document.getElementById('e').textContent='대시보드 프로그램이 꺼져 있어요. 실행기를 다시 켜주세요.';}b.disabled=false;};</script></body></html>"""
+
+
 def make_handler(app):
     class H(BaseHTTPRequestHandler):
         def log_message(self, *a):
             pass
+
+        def _sid(self):
+            for part in (self.headers.get("Cookie") or "").split(";"):
+                k, _, v = part.strip().partition("=")
+                if k == "asid":
+                    return v
+            return None
+
+        def _authed(self):
+            sid = self._sid()
+            return bool(sid) and sid in app.sessions
+
+        def _new_session(self):
+            sid = secrets.token_urlsafe(32)
+            app.sessions.add(sid)
+            return f"asid={sid}; Path=/; HttpOnly; SameSite=Strict"
+
+        def _redirect(self, to, cookie=None):
+            self.send_response(302)
+            self.send_header("Location", to)
+            self.send_header("Cache-Control", "no-store")
+            if cookie:
+                self.send_header("Set-Cookie", cookie)
+            self.send_header("Content-Length", "0")
+            self.end_headers()
 
         def _send(self, code, body, ctype="application/json; charset=utf-8"):
             b = body if isinstance(body, bytes) else body.encode("utf-8")
@@ -1313,12 +1459,19 @@ def make_handler(app):
             u = urllib.parse.urlparse(self.path)
             q = urllib.parse.parse_qs(u.query)
             if u.path == "/api/ping":
-                return self._send(200, '{"ok":true,"app":"asset-dashboard"}')
+                return self._send(200, json.dumps(dict(ok=True, app="asset-dashboard", ver=VERSION)))
+            if u.path in ("/", "/index.html") and (q.get("t") or [""])[0] in app.otps:
+                app.otps.discard(q["t"][0])                  # 실행기가 연 1회용 주소 → 바로 로그인
+                return self._redirect("/", self._new_session())
+            if not self._authed():
+                if u.path in ("/", "/index.html"):
+                    return self._send(200, LOGIN_HTML, "text/html; charset=utf-8")
+                return self._send(401, '{"error":"login"}')
             if u.path in ("/", "/index.html"):
                 with open(TEMPLATE, encoding="utf-8") as f:
                     return self._send(200, f.read().replace("__DATA__", "null"), "text/html; charset=utf-8")
             if u.path == "/api/data":
-                return self._send(200, json.dumps(app.data, ensure_ascii=False, default=str))
+                return self._send(200, json.dumps(dict(app.data, version=VERSION), ensure_ascii=False, default=str))
             if u.path == "/api/live":
                 ts = sorted({h["ticker"] for h in app.data["current"] if h.get("ticker")})
                 return self._send(200, json.dumps(app.mkt.live(ts), ensure_ascii=False))
@@ -1334,12 +1487,38 @@ def make_handler(app):
         def do_POST(self):
             app.last_seen = time.time()
             u = urllib.parse.urlparse(self.path)
-            if u.path == "/api/shutdown":
+            n = int(self.headers.get("Content-Length") or 0)
+            try:
+                body = json.loads(self.rfile.read(n) or b"{}")
+            except ValueError:
+                body = {}
+            pw_ok = lambda: isinstance(body, dict) and auth_check(str(body.get("password") or ""))
+            if u.path in ("/api/login", "/api/otp"):
+                if app.fails >= 20:
+                    return self._send(429, json.dumps(dict(ok=False, error="비밀번호를 너무 많이 틀렸어요. 실행기로 다시 켜주세요."), ensure_ascii=False))
+                if not pw_ok():
+                    app.fails += 1
+                    time.sleep(1)
+                    return self._send(200, json.dumps(dict(ok=False, error="비밀번호가 맞지 않아요."), ensure_ascii=False))
+                app.fails = 0
+                if u.path == "/api/otp":                     # 실행기를 다시 눌렀을 때: 브라우저용 1회용 열쇠
+                    t = secrets.token_urlsafe(24)
+                    app.otps.add(t)
+                    return self._send(200, json.dumps(dict(ok=True, token=t)))
+                b = b'{"ok":true}'
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json; charset=utf-8")
+                self.send_header("Set-Cookie", self._new_session())
+                self.send_header("Content-Length", str(len(b)))
+                self.end_headers()
+                self.wfile.write(b)
+                return
+            if u.path == "/api/shutdown" and (self._authed() or pw_ok()):
                 self._send(200, '{"ok":true}')
                 threading.Thread(target=app.server.shutdown, daemon=True).start()
                 return
-            n = int(self.headers.get("Content-Length") or 0)
-            body = json.loads(self.rfile.read(n) or b"{}")
+            if not self._authed():
+                return self._send(401, '{"error":"login"}')
             if u.path == "/api/overlay":
                 ov = dict(edits=body.get("edits", {}), added=body.get("added", []), removed=body.get("removed", []))
                 save_json(OVERLAY_PATH, ov)
@@ -1410,12 +1589,24 @@ def make_handler(app):
 IDLE_LIMIT = 10 * 60      # 브라우저 탭을 닫고 이 시간(초) 동안 요청이 없으면 자동 종료
 
 
-def running_on(port):
+def ping(port):
     try:
         with urllib.request.urlopen(f"http://127.0.0.1:{port}/api/ping", timeout=2) as r:
-            return b"asset-dashboard" in r.read()
+            d = json.loads(r.read() or b"{}")
+            return d if d.get("app") == "asset-dashboard" else None
     except Exception:
-        return False
+        return None
+
+
+def running_on(port):
+    return ping(port) is not None
+
+
+def post_local(port, path, obj):
+    req = urllib.request.Request(f"http://127.0.0.1:{port}{path}", data=json.dumps(obj).encode(),
+                                 headers={"Content-Type": "application/json"}, method="POST")
+    with urllib.request.urlopen(req, timeout=10) as r:
+        return json.loads(r.read() or b"{}")
 
 
 def free_port(start):
@@ -1433,6 +1624,10 @@ def free_port(start):
 
 def serve(paths, port, offline):
     """백그라운드(창 없음)에서 도는 대시보드 서버"""
+    global SNAP_KEY
+    k = os.environ.pop("ASSET_SNAP_KEY", None)
+    if k:
+        SNAP_KEY = bytes.fromhex(k)
     app = App(paths, offline)
     app.refresh()
     srv = ThreadingHTTPServer(("127.0.0.1", port), make_handler(app))
@@ -1451,7 +1646,7 @@ def serve(paths, port, offline):
     srv.serve_forever()
 
 
-def launch_background(paths, port, offline):
+def launch_background(paths, port, offline, app_pw=None):
     """비밀번호를 확인한 뒤 창 없는 서버를 띄우고, 준비되면 브라우저를 연다. 검은 창은 닫힌다."""
     import subprocess
     exe = sys.executable
@@ -1464,6 +1659,10 @@ def launch_background(paths, port, offline):
     env = dict(os.environ)
     if _PASSWORD:
         env["ASSET_XLSX_PASSWORD"] = _PASSWORD          # 자식 프로세스 메모리로만 전달 (파일·명령줄에 남기지 않음)
+    token = secrets.token_urlsafe(24)
+    env["ASSET_LOGIN_TOKEN"] = token                    # 이 실행기가 여는 브라우저만 비밀번호 없이 바로 들어가게
+    if app_pw and snap_key(app_pw):
+        env["ASSET_SNAP_KEY"] = snap_key(app_pw).hex()
     os.makedirs(os.path.join(BASE, "output"), exist_ok=True)
     log = os.path.join(BASE, "output", "오류기록.txt")
     if os.path.exists(log):
@@ -1488,7 +1687,7 @@ def launch_background(paths, port, offline):
         raise FriendlyError("대시보드 준비가 너무 오래 걸립니다. 인터넷 연결을 확인하고 다시 실행해주세요.")
     url = f"http://127.0.0.1:{port}/"
     print(f"\n\n대시보드를 열었습니다: {url}\n이 창은 곧 닫힙니다. 끌 때는 대시보드 오른쪽 위 [종료] 버튼을 누르세요.")
-    webbrowser.open(url)
+    webbrowser.open(url + "?t=" + token)
     time.sleep(3)
 
 
@@ -1507,6 +1706,8 @@ def main():
         serve(a.files, a.port, a.offline)
         return
 
+    app_pw = app_login()                              # 대시보드 비밀번호 (처음이면 새로 정함)
+
     if a.fix_excel:
         os.makedirs(DATA_DIR, exist_ok=True)
         paths = [os.path.abspath(p) for p in (a.files or sorted(os.path.join(DATA_DIR, f) for f in os.listdir(DATA_DIR)
@@ -1517,10 +1718,25 @@ def main():
         return
 
     if not a.static:                                  # 이미 켜져 있으면 브라우저만 연다
-        live_port = next((pt for pt in range(a.port, a.port + 10) if running_on(pt)), None)
-        if live_port:
+        live = next(((pt, d) for pt in range(a.port, a.port + 10) for d in [ping(pt)] if d), None)
+        if live and live[1].get("ver") != VERSION:
+            print("새 버전으로 바뀌어서, 켜져 있던 옛 대시보드를 끄고 다시 켭니다…")
+            try:
+                post_local(live[0], "/api/shutdown", dict(password=app_pw))
+            except Exception:
+                pass
+            for _ in range(20):
+                if not running_on(live[0]):
+                    break
+                time.sleep(0.5)
+            live = None if not running_on(live[0]) else live
+        if live:
             print("이미 실행 중인 대시보드를 엽니다.")
-            webbrowser.open(f"http://127.0.0.1:{live_port}/")
+            try:
+                t = post_local(live[0], "/api/otp", dict(password=app_pw)).get("token")
+            except Exception:
+                t = None
+            webbrowser.open(f"http://127.0.0.1:{live[0]}/" + (f"?t={t}" if t else ""))
             time.sleep(2)
             return
 
@@ -1533,7 +1749,7 @@ def main():
     print("읽을 엑셀:", ", ".join(os.path.basename(p) for p in paths))
 
     if a.static:
-        write_static(build(paths, a.offline), a.static)
+        write_static(build(paths, a.offline), a.static, snap_key(app_pw))
         print("저장:", a.static)
         return
 
@@ -1545,9 +1761,11 @@ def main():
         url = f"http://127.0.0.1:{port}/"
         threading.Timer(3, lambda: webbrowser.open(url)).start()
         print(f"대시보드: {url}  (이 창을 닫으면 종료)")
+        global SNAP_KEY
+        SNAP_KEY = snap_key(app_pw)
         serve(paths, port, a.offline)
         return
-    launch_background(paths, port, a.offline)
+    launch_background(paths, port, a.offline, app_pw)
 
 
 def run():
