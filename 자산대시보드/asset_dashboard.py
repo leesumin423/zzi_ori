@@ -816,6 +816,41 @@ def apply_other_tx(txs, salary, loans, divs, mkt):
             dv[part][m - 1] += amt_krw; dv["total"][m - 1] += amt_krw
 
 
+def auto_tickers(names, mkt):
+    """티커가 안 붙은 종목명 → 네이버 검색에서 이름(또는 티커)이 정확히 같은 종목만 골라 티커를 찾는다.
+    찾은 건 data/종목코드.json 에 저장(화면 '티커' 칸에서 고칠 수 있음), 못 찾은 이름은 cache 에 기억해 다시 묻지 않음."""
+    path = os.path.join(CACHE_DIR, "ticker_auto.json")
+    miss = load_json(path, {})
+    found = {}
+    if mkt.offline:
+        return found
+    key = lambda x: re.sub(r"[\s.\-]", "", str(x or "")).upper()
+    for name in dict.fromkeys(n.strip() for n in names if n and n.strip()):
+        if miss.get(name, 0) > time.time() - 7 * 86400:
+            continue
+        code = None
+        try:
+            d = json.loads(mkt._get("https://ac.stock.naver.com/ac?q=" + urllib.parse.quote(name) + "&target=stock", 8))
+            items = [i for i in d.get("items", []) if i.get("nationCode") in ("KOR", "USA")]
+            hit = [i for i in items if key(i.get("name")) == key(name)] or \
+                  [i for i in items if i.get("nationCode") == "USA" and key(i.get("code")) == key(name)]
+            if hit:
+                code = hit[0]["code"].upper()
+        except Exception:
+            continue
+        if code:
+            found[name] = code
+        else:
+            miss[name] = time.time()
+    save_json(path, miss)
+    if found:
+        saved = load_json(TICKER_PATH, {})
+        for n, c in found.items():
+            saved.setdefault(n, c)
+        save_json(TICKER_PATH, saved)
+    return found
+
+
 def build(paths, offline=False, mkt=None):
     tmap = ticker_map()
     books = find_books(paths)
@@ -828,6 +863,12 @@ def build(paths, offline=False, mkt=None):
     loans = parse_loans(books["loan"])
     us_sheets = parse_us_sheets(pf, tmap)
     kr_years = parse_kr_journals(pf, tmap)
+    no_tk = [h["name"] for s in us_sheets for h in s["holdings"] + s["sells"] if not h.get("ticker")]
+    no_tk += [h["name"] for y in kr_years.values() for h in y["holdings"] if not h.get("ticker")]
+    if no_tk and auto_tickers(no_tk, mkt):                 # 새로 찾은 티커가 있으면 다시 읽어 반영
+        tmap = ticker_map()
+        us_sheets = parse_us_sheets(pf, tmap)
+        kr_years = parse_kr_journals(pf, tmap)
     divs = parse_dividends(pf)
     networth = parse_networth(pf)
     overlay = load_json(OVERLAY_PATH, {"edits": {}, "added": [], "removed": []})
