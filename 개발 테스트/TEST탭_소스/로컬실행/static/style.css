@@ -1,0 +1,9 @@
+/* 로컬 실행 전용 최소 스타일 — 포털의 static/style.css 중 TEST 탭이 쓰는 색 변수만 옮겼습니다.
+   포털에는 배포되지 않습니다(TEST탭_배포.ps1은 이 폴더를 복사하지 않음). */
+:root {
+  --blue-50: #eef5ff; --blue-700: #1553b8;
+  --bg: #f2f4f6; --surface-2: #f6f8fb; --border: #e1e6ec;
+  --accent: #3182f6; --text-muted: #8b95a1; --danger-text: #c92a3a;
+  --line-outer: #4e5968; --line-inner: #c7d0db;
+}
+body { font-family: "Malgun Gothic", "Apple SD Gothic Neo", sans-serif; font-size: 11pt; color: #191f28; margin: 0; }
