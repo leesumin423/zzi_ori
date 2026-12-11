@@ -66,3 +66,7 @@ Thumbs.db
 # 로그/캐시(실행할 때마다 새로 생김)
 *.log
 theme_daily_cache.json
+
+# API 키 파일은 저장소에 올리지 않는다
+.dart_api_key
+.krx_api_key
