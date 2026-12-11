@@ -12,7 +12,9 @@ import os
 import re
 import subprocess
 
-from flask import flash, jsonify, redirect, render_template, request, url_for
+from urllib.parse import quote
+
+from flask import abort, flash, jsonify, redirect, render_template, request, send_from_directory, url_for
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 DOC_DIR = "개발 테스트"
@@ -82,6 +84,29 @@ def _inline(s):
     return s
 
 
+IMG_EXT = (".svg", ".png", ".jpg", ".jpeg", ".gif", ".webp")
+IMG_LINE = re.compile(r"^\s*!\[([^\]]*)\]\(([^)\s]+)\)\s*$")
+
+
+def _safe_asset(rel):
+    """'개발 테스트' 폴더 안의 이미지 상대경로만 허용한다(외부 주소·상위 폴더·절대경로 금지)."""
+    rel = rel.replace("\\", "/")
+    parts = rel.split("/")
+    if (not rel or rel.startswith("/") or ":" in rel or any(p in ("", ".", "..") for p in parts)
+            or not rel.lower().endswith(IMG_EXT)):
+        return None
+    return rel
+
+
+def _image(alt, rel):
+    rel = _safe_asset(rel)
+    if not rel:
+        return f'<p class="mut">[이미지를 표시할 수 없습니다: {html.escape(alt)}]</p>'
+    src = "/test/asset/" + quote(rel)
+    return (f'<figure><img src="{src}" alt="{html.escape(alt, quote=True)}" loading="lazy">'
+            + (f"<figcaption>{html.escape(alt)}</figcaption>" if alt else "") + "</figure>")
+
+
 def _cells(line):
     return [c.strip() for c in line.strip().strip("|").split("|")]
 
@@ -100,6 +125,10 @@ def md_to_html(text):
                 i += 1
             i += 1
             out.append("<pre>" + html.escape("\n".join(buf)) + "</pre>")
+        elif IMG_LINE.match(ln):
+            m = IMG_LINE.match(ln)
+            out.append(_image(m.group(1), m.group(2)))
+            i += 1
         elif re.match(r"^#{1,4}\s", ln):
             lv = len(ln) - len(ln.lstrip("#"))
             out.append(f"<h{lv}>{_inline(ln[lv:].strip())}</h{lv}>")
@@ -133,7 +162,7 @@ def md_to_html(text):
         else:
             buf = []
             while i < n and lines[i].strip() and not re.match(r"^(#{1,4}\s|```|>|\s*\|)", lines[i]) \
-                    and not re.match(r"^\s*([-*]|\d+\.)\s+", lines[i]):
+                    and not re.match(r"^\s*([-*]|\d+\.)\s+", lines[i]) and not IMG_LINE.match(lines[i]):
                 buf.append(lines[i].strip())
                 i += 1
             out.append("<p>" + _inline(" ".join(buf)) + "</p>")
@@ -180,6 +209,20 @@ def register(app, login_required, current_user, access_ok=None):
             body = f.read()
         info, dirty = _doc_info(fname)
         return jsonify({"ok": True, "html": md_to_html(body), "commit": info, "dirty": dirty})
+
+    @app.route("/test/asset/<path:rel>")
+    @login_required
+    def devtest_asset(rel):
+        """문서에 넣은 이미지(차트 등). SVG 안의 스크립트가 돌지 않도록 CSP로 막는다."""
+        if not _allowed():
+            abort(403)
+        rel = _safe_asset(rel)
+        if not rel:
+            abort(404)
+        resp = send_from_directory(os.path.join(REPO, DOC_DIR), rel, max_age=0)
+        resp.headers["Content-Security-Policy"] = "default-src 'none'; style-src 'unsafe-inline'; img-src data:; sandbox"
+        resp.headers["X-Content-Type-Options"] = "nosniff"
+        return resp
 
     @app.route("/test/api/status")
     @login_required
